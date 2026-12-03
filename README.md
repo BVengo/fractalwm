@@ -11,8 +11,29 @@ then started to create a real WM for Mac after the great reception to it. This i
 claim any credit for the ideas here at this stage, I just really wanted to be able to use what was demoed for myself. Perhaps this
 will come into its own as a unique Linux WM but, for now, that is not my goal.
 
-## Running
+## Running the prototype
+
+Must be run on Wayland.
+Open a nested compositor window and run the prototype:
 
 ```sh
-cargo run
+cargo run --locked
 ```
+
+### Build requirements
+
+Use stable Rust and development libraries for Wayland, xkbcommon and EGL, plus
+an OpenGL ES capable graphics stack. On Arch/EndeavourOS:
+
+```sh
+sudo pacman -S --needed wayland libxkbcommon libglvnd alacritty
+```
+
+On Debian/Ubuntu, the build dependencies are:
+
+```sh
+sudo apt-get install libwayland-dev libxkbcommon-dev libegl1-mesa-dev
+```
+
+## Contributing
+See [CONTRIBUTING.md](CONTRIBUTING.md) for checks.
