@@ -16,6 +16,7 @@ use smithay::{
 };
 
 use crate::{CalloopData, Compositor};
+use fractal_core::SplitDirection;
 
 pub fn init_winit(
     event_loop: &mut EventLoop<CalloopData>,
@@ -26,7 +27,9 @@ pub fn init_winit(
 
     let (mut backend, winit) = winit::init()?;
 
-    backend.window().set_title("FractalWM — two fixed windows");
+    backend
+        .window()
+        .set_title(window_title(state.split_direction));
 
     let mode = Mode {
         size: backend.window_size(),
@@ -74,7 +77,17 @@ pub fn init_winit(
                     );
                     state.arrange();
                 }
-                WinitEvent::Input(event) => state.process_input_event(event),
+                WinitEvent::Input(event) => {
+                    let previous_direction = state.split_direction;
+
+                    state.process_input_event(event);
+
+                    if state.split_direction != previous_direction {
+                        backend
+                            .window()
+                            .set_title(window_title(state.split_direction));
+                    }
+                }
                 WinitEvent::Redraw => {
                     if let Err(error) =
                         render_frame(&mut backend, &output, &state.space, &mut damage_tracker)
@@ -109,6 +122,13 @@ pub fn init_winit(
         })?;
 
     Ok(())
+}
+
+fn window_title(direction: SplitDirection) -> &'static str {
+    match direction {
+        SplitDirection::Right => "FractalWM | next split: right | Ctrl+Alt+H/V/Enter",
+        SplitDirection::Below => "FractalWM | next split: below | Ctrl+Alt+H/V/Enter",
+    }
 }
 
 fn render_frame(

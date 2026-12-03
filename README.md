@@ -20,6 +20,15 @@ Open a nested compositor window and run the prototype:
 cargo run --locked
 ```
 
+### Controls
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Alt+H | Place the next window to the right of the focused window |
+| Ctrl+Alt+V | Place the next window below the focused window |
+| Ctrl+Alt+Enter | Launch another instance of the configured application |
+
+
 ### Build requirements
 
 Use stable Rust and development libraries for Wayland, xkbcommon and EGL, plus

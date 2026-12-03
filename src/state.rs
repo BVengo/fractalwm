@@ -24,7 +24,12 @@ use smithay::{
     },
 };
 
-use crate::CalloopData;
+use crate::{
+    CalloopData,
+    launcher::{LaunchCommand, Launcher},
+};
+use fractal_core::{Layout, SplitDirection};
+use smithay::input::keyboard::Keycode;
 
 pub struct Compositor {
     pub start_time: std::time::Instant,
@@ -32,7 +37,10 @@ pub struct Compositor {
     pub display_handle: DisplayHandle,
 
     pub space: Space<Window>,
-    slots: crate::window_slots::WindowSlots,
+    pub(crate) layout: Layout<Window>,
+    pub(crate) split_direction: SplitDirection,
+    pub(crate) intercepted_keys: Vec<Keycode>,
+    launcher: Launcher,
     pub loop_signal: LoopSignal,
 
     // Smithay State
@@ -48,9 +56,10 @@ pub struct Compositor {
 }
 
 impl Compositor {
-    pub fn new(
+    pub(crate) fn new(
         event_loop: &mut EventLoop<CalloopData>,
         display: Display<Self>,
+        command: LaunchCommand,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let start_time = std::time::Instant::now();
 
@@ -63,7 +72,7 @@ impl Compositor {
         let mut seat_state = SeatState::new();
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let popups = PopupManager::default();
-        let slots = crate::window_slots::WindowSlots::default();
+        let layout = Layout::default();
 
         // A seat is a group of keyboards, pointer and touch devices.
         // A seat typically has a pointer and maintains a keyboard focus and a pointer focus.
@@ -90,7 +99,10 @@ impl Compositor {
             display_handle,
 
             space,
-            slots,
+            layout,
+            split_direction: SplitDirection::Right,
+            intercepted_keys: Vec::new(),
+            launcher: Launcher::new(command),
             loop_signal,
             socket_name,
 
@@ -143,7 +155,7 @@ impl Compositor {
         Ok(socket_name)
     }
 
-    /// Apply the two fixed slots without depending on Space's stacking order.
+    /// Apply the recursive layout without depending on Space's stacking order.
     pub fn arrange(&mut self) {
         let Some(output) = self.space.outputs().next() else {
             return;
@@ -153,15 +165,19 @@ impl Compositor {
             return;
         };
 
-        let Some(rects) = fractal_core::two_columns(geometry.size.w, geometry.size.h, 16) else {
-            return;
-        };
+        let rectangles = self.layout.rectangles(geometry.size.w, geometry.size.h, 16);
 
-        for (window, rect) in self.slots.iter().zip(rects) {
-            let Some(window) = window else { continue };
+        for (window, rect) in rectangles {
+            if rect.width == 0 || rect.height == 0 {
+                self.space.unmap_elem(&window);
+                continue;
+            }
 
-            self.space
-                .map_element(window.clone(), (rect.x, rect.y), false);
+            self.space.map_element(
+                window.clone(),
+                (geometry.loc.x + rect.x, geometry.loc.y + rect.y),
+                false,
+            );
 
             let toplevel = window.toplevel().unwrap();
             toplevel.with_pending_state(|state| {
@@ -183,18 +199,42 @@ impl Compositor {
         }
     }
 
-    pub(crate) fn add_window(&mut self, surface: ToplevelSurface) -> Result<(), Window> {
+    pub(crate) fn launch_window(&mut self) -> std::io::Result<()> {
+        self.launcher.launch(&self.socket_name)
+    }
+
+    pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
+        let focused_surface = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        let focused_window = self.layout.windows().into_iter().find(|window| {
+            window
+                .toplevel()
+                .is_some_and(|toplevel| Some(toplevel.wl_surface()) == focused_surface.as_ref())
+        });
         let window = Window::new_wayland_window(surface);
 
-        self.slots.insert(window)?;
+        self.layout.insert(
+            window.clone(),
+            focused_window.as_ref(),
+            self.split_direction,
+        );
         self.arrange();
-
-        Ok(())
+        self.focus_window(Some(&window), smithay::utils::SERIAL_COUNTER.next_serial());
     }
 
     pub(crate) fn remove_window(&mut self, surface: &ToplevelSurface) {
-        if let Some(window) = self.slots.remove(surface) {
+        let window = self
+            .layout
+            .windows()
+            .into_iter()
+            .find(|window| window.toplevel() == Some(surface));
+
+        if let Some(window) = window {
+            self.layout.remove(&window);
             self.space.unmap_elem(&window);
+            self.arrange();
         }
     }
 

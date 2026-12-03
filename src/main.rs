@@ -1,11 +1,11 @@
 mod handlers;
 mod input;
+mod launcher;
 mod state;
-mod window_slots;
 mod winit;
 
+use launcher::LaunchCommand;
 use std::ffi::OsString;
-use std::process::Child;
 
 use smithay::reexports::{
     calloop::EventLoop,
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new()?;
     let display: Display<Compositor> = Display::new()?;
     let display_handle = display.handle();
-    let state = Compositor::new(&mut event_loop, display)?;
+    let state = Compositor::new(&mut event_loop, display, command)?;
     let mut data = CalloopData {
         state,
         display_handle,
@@ -44,24 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     crate::winit::init_winit(&mut event_loop, &mut data)?;
     tracing::info!(socket = ?data.state.socket_name, "Nested compositor listening");
 
-    // Set only the children's environment; preserve our connection to the host.
-    let mut children = Children::default();
-    for _ in 0..2 {
-        let child = std::process::Command::new(&command.executable)
-            .args(&command.arguments)
-            .env("WAYLAND_DISPLAY", &data.state.socket_name)
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .spawn()
-            .map_err(|err| {
-                format!(
-                    "could not launch {}: {err}",
-                    command.executable.to_string_lossy()
-                )
-            })?;
-
-        children.track(child);
-    }
+    data.state.launch_window()?;
     event_loop.run(None, &mut data, |_| {})?;
     Ok(())
 }
@@ -69,11 +52,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 pub struct CalloopData {
     state: Compositor,
     display_handle: DisplayHandle,
-}
-
-struct LaunchCommand {
-    executable: OsString,
-    arguments: Vec<OsString>,
 }
 
 enum StartupAction {
@@ -106,25 +84,4 @@ fn parse_arguments(
         executable,
         arguments: arguments.collect(),
     }))
-}
-
-/// Reap the two directly launched processes when the outer window closes.
-#[derive(Default)]
-struct Children {
-    processes: Vec<Child>,
-}
-
-impl Children {
-    fn track(&mut self, child: Child) {
-        self.processes.push(child);
-    }
-}
-
-impl Drop for Children {
-    fn drop(&mut self) {
-        for child in &mut self.processes {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
 }

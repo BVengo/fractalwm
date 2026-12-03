@@ -2,16 +2,22 @@
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::FilterResult,
+        keyboard::{FilterResult, Keysym},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
 };
 
 use crate::state::Compositor;
+use fractal_core::SplitDirection;
+
+enum Shortcut {
+    Split(SplitDirection),
+    Launch,
+}
 
 impl Compositor {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -19,15 +25,65 @@ impl Compositor {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = Event::time_msec(&event);
+                let keycode = event.key_code();
+                let key_state = event.state();
+                let keyboard = self.seat.get_keyboard().unwrap();
+                let shortcuts_allowed = !keyboard.is_grabbed();
 
-                self.seat.get_keyboard().unwrap().input::<(), _>(
+                let shortcut = keyboard.input(
                     self,
-                    event.key_code(),
-                    event.state(),
+                    keycode,
+                    key_state,
                     serial,
                     time,
-                    |_, _, _| FilterResult::Forward,
+                    |state, modifiers, key| {
+                        // Match releases by keycode even if modifiers changed or focus moved.
+                        if let Some(index) = state
+                            .intercepted_keys
+                            .iter()
+                            .position(|key| *key == keycode)
+                        {
+                            if key_state == KeyState::Released {
+                                state.intercepted_keys.remove(index);
+                            }
+                            return FilterResult::Intercept(None);
+                        }
+
+                        if key_state != KeyState::Pressed
+                            || !shortcuts_allowed
+                            || !modifiers.ctrl
+                            || !modifiers.alt
+                            || modifiers.shift
+                            || modifiers.logo
+                        {
+                            return FilterResult::Forward;
+                        }
+
+                        let shortcut = match key.modified_sym() {
+                            Keysym::h | Keysym::H => Shortcut::Split(SplitDirection::Right),
+                            Keysym::v | Keysym::V => Shortcut::Split(SplitDirection::Below),
+                            Keysym::Return => Shortcut::Launch,
+                            _ => return FilterResult::Forward,
+                        };
+
+                        state.intercepted_keys.push(keycode);
+
+                        FilterResult::Intercept(Some(shortcut))
+                    },
                 );
+
+                match shortcut.flatten() {
+                    Some(Shortcut::Split(direction)) => {
+                        self.split_direction = direction;
+                        tracing::info!(?direction, "Next window split direction selected");
+                    }
+                    Some(Shortcut::Launch) => {
+                        if let Err(error) = self.launch_window() {
+                            tracing::warn!(%error, "Could not launch application");
+                        }
+                    }
+                    None => {}
+                }
             }
             InputEvent::PointerMotion { .. } => {}
             InputEvent::PointerMotionAbsolute { event, .. } => {

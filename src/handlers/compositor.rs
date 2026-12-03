@@ -36,15 +36,16 @@ impl CompositorHandler for Compositor {
                 root = parent;
             }
             if let Some(window) = self
-                .space
-                .elements()
+                .layout
+                .windows()
+                .into_iter()
                 .find(|w| w.toplevel().unwrap().wl_surface() == &root)
             {
                 window.on_commit();
             }
         };
 
-        xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
+        xdg_shell::handle_commit(&mut self.popups, &self.layout.windows(), surface);
     }
 }
 

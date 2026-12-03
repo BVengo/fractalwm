@@ -3,8 +3,8 @@ use crate::Compositor;
 use smithay::{
     delegate_xdg_shell,
     desktop::{
-        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
-        Window, find_popup_root_surface, get_popup_toplevel_coords,
+        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
+        find_popup_root_surface, get_popup_toplevel_coords,
     },
     input::pointer::Focus,
     reexports::wayland_server::protocol::{wl_seat, wl_surface::WlSurface},
@@ -20,13 +20,7 @@ impl XdgShellHandler for Compositor {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        if let Err(window) = self.add_window(surface) {
-            tracing::warn!("Both fixed window slots are occupied; closing additional toplevel");
-
-            if let Some(toplevel) = window.toplevel() {
-                toplevel.send_close();
-            }
-        }
+        self.add_window(surface);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -127,10 +121,10 @@ impl XdgShellHandler for Compositor {
 delegate_xdg_shell!(Compositor);
 
 /// Should be called on `WlSurface::commit`
-pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
+pub fn handle_commit(popups: &mut PopupManager, windows: &[Window], surface: &WlSurface) {
     // Handle toplevel commits.
-    if let Some(toplevel) = space
-        .elements()
+    if let Some(toplevel) = windows
+        .iter()
         .filter_map(Window::toplevel)
         .find(|toplevel| toplevel.wl_surface() == surface)
         && !toplevel.is_initial_configure_sent()
