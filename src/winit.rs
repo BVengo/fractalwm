@@ -117,8 +117,6 @@ fn render_frame(
     space: &Space<Window>,
     damage_tracker: &mut OutputDamageTracker,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let buffer_age = backend.buffer_age().unwrap_or(0);
-
     let damage = {
         let (renderer, mut framebuffer) = backend.bind()?;
 
@@ -132,7 +130,10 @@ fn render_frame(
             renderer,
             &mut framebuffer,
             1.0,
-            buffer_age,
+            // GlesRenderer makes the EGL surface current during rendering, so
+            // querying buffer age before this call can fail with EGL_BAD_SURFACE.
+            // Use age zero to repaint the full output whenever the scene changes.
+            0,
             [space],
             &[],
             damage_tracker,
