@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+cargo fmt --all
+
+if ! git diff --quiet -- '*.rs'; then
+    printf '%s\n' 'Rust formatting ran. Review and stage the Rust changes, then retry the commit.' >&2
+    printf '%s\n' 'This hook requires Rust files to be fully staged and never stages changes for you.' >&2
+    exit 1
+fi

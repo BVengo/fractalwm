@@ -1,0 +1,18 @@
+# Fractal Window Manager
+
+Name clearly TBD. A zoomable, hierarchical tiling window manager for Linux Wayland.
+
+I saw a fantastic video [What happens when you make an operating system fractal?](https://www.youtube.com/watch?v=Kd9AbKawwhg) by Dan Fessler,
+and the look and feel immediately clicked for me in a way that other Linux WMs currently do not. I have spent a lot of time playing with
+Hyprland, Sway, Niri, you name it. Niri is what I presently use, but still feel that navigation is a bit difficult.
+
+The original project [TrellisWM](https://trelliswm.app/) was initially just a proof of concept written in TypeScript, but Fessler
+then started to create a real WM for Mac after the great reception to it. This is my attempt to bring it into Linux. I do not
+claim any credit for the ideas here at this stage, I just really wanted to be able to use what was demoed for myself. Perhaps this
+will come into its own as a unique Linux WM but, for now, that is not my goal.
+
+## Running
+
+```sh
+cargo run
+```

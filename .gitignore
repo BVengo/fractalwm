@@ -1,0 +1,38 @@
+# Rust build output (including nested crates)
+target/
+**/*.rs.bk
+
+# Coverage and profiling
+/coverage/
+/tarpaulin-report.html
+/cobertura.xml
+*.profraw
+*.profdata
+
+# Local environment and secrets; keep example configuration trackable
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+.direnv/
+
+# Editor and IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+
+# Operating system metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# Cargo.lock is intentionally tracked for this application.
