@@ -135,7 +135,22 @@ impl Compositor {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
+                if button_state == ButtonState::Pressed {
+                    if !self.held_buttons.contains(&button) {
+                        self.held_buttons.push(button);
+                    }
+                } else {
+                    self.held_buttons.retain(|held| *held != button);
+                }
 
+                // A client titlebar request starts asynchronously after the
+                // press was forwarded, so register its held release here too.
+                if button == 0x110
+                    && self.pointer_drag.is_some()
+                    && !self.intercepted_buttons.contains(&button)
+                {
+                    self.intercepted_buttons.push(button);
+                }
                 if let Some(index) = self
                     .intercepted_buttons
                     .iter()
@@ -144,6 +159,12 @@ impl Compositor {
                     if button_state == ButtonState::Released {
                         self.intercepted_buttons.remove(index);
                         if button == 0x110 {
+                            self.release_client_drag_button(&ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            });
                             self.finish_layout_drag(pointer.current_location(), serial);
                         }
                     }

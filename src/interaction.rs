@@ -1,8 +1,12 @@
-//! Compositor-owned pointer gestures. Client clicks never start a layout move.
+//! Compositor-owned gestures and validated client titlebar move requests.
 use fractal_core::{DropPlacement, Rect};
 use smithay::{
+    backend::input::ButtonState,
     desktop::Window,
+    input::pointer::{ButtonEvent, ClickGrab, MotionEvent},
+    reexports::wayland_server::protocol::wl_seat::WlSeat,
     utils::{Logical, Point, Serial},
+    wayland::shell::xdg::ToplevelSurface,
 };
 
 use crate::Compositor;
@@ -13,6 +17,7 @@ pub(crate) struct PointerDrag {
     origin: Point<f64, Logical>,
     moved: bool,
     cancelled: bool,
+    forwarded_press: bool,
 }
 
 impl Compositor {
@@ -46,14 +51,28 @@ impl Compositor {
             self.arrange();
             self.focus_window(Some(&window), serial);
             (window, Some(path))
-        } else if modifiers.ctrl && modifiers.alt && !modifiers.logo && !modifiers.shift {
-            let Some((window, _)) = self.tile_under(position) else {
+        } else {
+            let Some(tile) = self
+                .decoration_scene()
+                .windows
+                .into_iter()
+                .find(|tile| crate::decorations::contains(tile.outer, position))
+            else {
                 return false;
             };
-            self.focus_window(Some(&window), serial);
-            (window, None)
-        } else {
-            return false;
+            let border = !crate::decorations::contains(tile.content, position);
+            let content_shortcut =
+                modifiers.ctrl && modifiers.alt && !modifiers.logo && !modifiers.shift;
+            if !border && !content_shortcut {
+                return false;
+            }
+            if border {
+                tracing::debug!("Starting border layout drag");
+            } else {
+                tracing::debug!("Starting modified content layout drag");
+            }
+            self.focus_window(Some(&tile.window), serial);
+            (tile.window, None)
         };
         self.pointer_drag = Some(PointerDrag {
             source,
@@ -61,8 +80,98 @@ impl Compositor {
             origin: position,
             moved: false,
             cancelled: false,
+            forwarded_press: false,
         });
         true
+    }
+
+    /// Transfer an application's implicit click grab to a layout drag. A move
+    /// request is valid only while its initiating left press is still held and
+    /// belongs to this toplevel. Popup and data-device grabs cannot be replaced.
+    pub(crate) fn begin_client_layout_drag(
+        &mut self,
+        surface: &ToplevelSurface,
+        seat: &WlSeat,
+        serial: Serial,
+    ) {
+        if !self.seat.owns(seat)
+            || self.pointer_drag.is_some()
+            || self.held_buttons.as_slice() != [0x110]
+        {
+            tracing::debug!(
+                "Titlebar layout drag rejected: seat or held button mismatch, or drag active"
+            );
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let start = pointer
+            .with_grab(|grab_serial, grab| {
+                (grab_serial == serial && grab.is::<ClickGrab<Self>>())
+                    .then(|| grab.start_data().clone())
+            })
+            .flatten();
+        let Some(start) = start.filter(|start| {
+            start.button == 0x110
+                && start.focus.as_ref().is_some_and(|(focus, _)| {
+                    let mut root = focus.clone();
+                    while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                        root = parent;
+                    }
+                    root == *surface.wl_surface()
+                })
+        }) else {
+            tracing::debug!("Titlebar layout drag rejected: invalid click grab serial or surface");
+            return;
+        };
+        let Some(window) = self.layout.windows().into_iter().find(|window| {
+            window.toplevel() == Some(surface) && self.space.element_location(window).is_some()
+        }) else {
+            return;
+        };
+        self.pointer_drag = Some(PointerDrag {
+            source: window,
+            tab_path: None,
+            origin: start.location,
+            moved: false,
+            cancelled: false,
+            forwarded_press: true,
+        });
+        let location = pointer.current_location();
+        self.update_layout_drag(location);
+        let time = self.start_time.elapsed().as_millis() as u32;
+        // The original press has reached the client. Clearing pointer focus is
+        // the shell move handoff; keep its pressed-button bookkeeping until the
+        // real release, which is recorded before pointer focus is restored.
+        pointer.unset_grab(self, serial, time);
+        pointer.motion(
+            self,
+            None,
+            &MotionEvent {
+                location,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+        tracing::debug!("Starting titlebar layout drag");
+    }
+
+    pub(crate) fn release_client_drag_button(&mut self, event: &ButtonEvent) {
+        if event.button == 0x110
+            && event.state == ButtonState::Released
+            && self
+                .pointer_drag
+                .as_ref()
+                .is_some_and(|drag| drag.forwarded_press)
+            && let Some(pointer) = self.seat.get_pointer()
+        {
+            // Pointer focus is still cleared, so this updates physical button
+            // state without delivering an orphan release to the drop target.
+            pointer.button(self, event);
+            pointer.frame(self);
+        }
     }
 
     pub(crate) fn update_layout_drag(&mut self, position: Point<f64, Logical>) {

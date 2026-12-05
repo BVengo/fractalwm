@@ -52,6 +52,7 @@ pub struct Compositor {
     pub(crate) intercepted_keys: Vec<Keycode>,
     pub(crate) pointer_drag: Option<crate::interaction::PointerDrag>,
     pub(crate) intercepted_buttons: Vec<u32>,
+    pub(crate) held_buttons: Vec<u32>,
     launcher: Launcher,
     pub loop_signal: LoopSignal,
 
@@ -120,6 +121,7 @@ impl Compositor {
             intercepted_keys: Vec::new(),
             pointer_drag: None,
             intercepted_buttons: Vec::new(),
+            held_buttons: Vec::new(),
             launcher: Launcher::new(command),
             loop_signal,
             socket_name,

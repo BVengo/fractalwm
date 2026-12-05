@@ -23,6 +23,10 @@ impl XdgShellHandler for Compositor {
         self.add_window(surface);
     }
 
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        self.begin_client_layout_drag(&surface, &seat, serial);
+    }
+
     fn fullscreen_request(
         &mut self,
         surface: ToplevelSurface,
