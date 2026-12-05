@@ -96,7 +96,7 @@ enum Node<T> {
     Window(T),
     Split {
         direction: SplitDirection,
-        ratio: i32,
+        ratio: f64,
         first: Box<Node<T>>,
         second: Box<Node<T>>,
     },
@@ -114,6 +114,19 @@ pub enum DropPlacement {
     Above,
     Below,
     Tab,
+}
+
+impl DropPlacement {
+    fn axis(self) -> Option<SplitDirection> {
+        match self {
+            Self::Left | Self::Right => Some(SplitDirection::Right),
+            Self::Above | Self::Below => Some(SplitDirection::Below),
+            Self::Tab => None,
+        }
+    }
+    fn before(self) -> bool {
+        matches!(self, Self::Left | Self::Above)
+    }
 }
 
 /// One tab cell. Paths identify a tab child in this scene and must be refreshed
@@ -142,8 +155,12 @@ pub struct SplitSeam {
     pub rect: Rect,
     pub bounds: Rect,
     pub direction: SplitDirection,
-    /// First child share in basis points: 5000 is 50%, with limits 500–9500.
+    /// Cumulative boundary position in basis points of the aligned group.
     pub ratio: i32,
+    /// Axis span occupied by panel regions, excluding all aligned gaps.
+    pub available: i32,
+    /// Index of the child immediately before this boundary in the aligned group.
+    pub boundary: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -359,9 +376,12 @@ impl<T: Clone + PartialEq> Layout<T> {
             self.root.as_mut().unwrap().select(&selected);
             return true;
         }
-        let destination = root.path_after_detach(source_path, group_path);
+        let mut members = Vec::new();
+        root.at(group_path).unwrap().collect_windows(&mut members);
+        members.retain(|id| !root.at(source_path).unwrap().contains(id));
         let (remaining, moved) = self.root.take().unwrap().detach(source_path);
         let mut root = remaining.expect("destination group survives");
+        let destination = root.selection_path(&members);
         let selected = moved.first_visible().clone();
         let Node::Tabs { children, active } =
             root.at_mut(&destination).expect("relocated destination")
@@ -455,12 +475,16 @@ impl<T: Clone + PartialEq> Layout<T> {
         if !root.contains(target) || source.contains(target) {
             return false;
         }
-        if root.already_placed(path, &root.window_path(target).unwrap(), placement) {
-            return false;
-        }
+        let seam = root.tile_seam(target, placement);
         let (remaining, moved) = self.root.take().unwrap().detach(path);
         let mut root = remaining.expect("destination survives detaching source");
-        root.insert_node(moved, target, placement);
+        let selected = moved.first_visible().clone();
+        if let Some(seam) = seam {
+            root.insert_seam(&seam, moved);
+        } else {
+            root.insert_node(moved, target, placement);
+        }
+        root.select(&selected);
         self.root = Some(root);
         true
     }
@@ -485,53 +509,59 @@ impl<T: Clone + PartialEq> Layout<T> {
         let Some(root) = &self.root else {
             return false;
         };
-        let path = if let Some((view, paths)) = (!selection.is_empty())
-            .then(|| root.filtered_view(selection))
-            .flatten()
-        {
-            let Some(path) = view.resize_boundary_path(target, direction) else {
-                return false;
-            };
-            let Some((_, original)) = paths.iter().rev().find(|(view, _)| *view == path) else {
-                return false;
-            };
-            original.clone()
-        } else {
-            let Some(path) = root.resize_boundary_path(target, direction) else {
-                return false;
-            };
-            path
+        let axis = match direction {
+            FocusDirection::Left | FocusDirection::Right => SplitDirection::Right,
+            FocusDirection::Up | FocusDirection::Down => SplitDirection::Below,
         };
-        let Some(Node::Split { ratio, .. }) =
-            self.root.as_mut().and_then(|root| root.at_mut(&path))
+        let scene = self.rectangles_with_tabs_in_view(selection, 10_000, 10_000, 0, 0, 0);
+        if !scene.windows.iter().any(|(id, _)| id == target) {
+            return false;
+        }
+        let Some(seam) = scene
+            .seams
+            .iter()
+            .filter(|seam| {
+                seam.direction == axis
+                    && root
+                        .at(&seam.path)
+                        .is_some_and(|node| node.contains(target))
+            })
+            .max_by_key(|seam| seam.path.len())
         else {
             return false;
         };
-        let delta = delta.saturating_mul(100);
-        let next = match direction {
-            FocusDirection::Left | FocusDirection::Up => ratio.saturating_sub(delta),
-            FocusDirection::Right | FocusDirection::Down => ratio.saturating_add(delta),
-        }
-        .clamp(500, 9500);
-        let changed = next != *ratio;
-        *ratio = next;
-        changed
-    }
-
-    /// Swap visible leaf contents without changing split proportions, nesting,
-    /// or tab selections. Keyboard moves can therefore be reversed exactly.
-    pub fn swap_windows(&mut self, source: &T, target: &T) -> bool {
-        let Some(root) = &mut self.root else {
+        let group = root.at(&seam.path).unwrap();
+        let children: Vec<_> = group
+            .aligned(axis)
+            .into_iter()
+            .filter(|(node, _, _)| {
+                selection.is_empty() || selection.iter().any(|id| node.contains(id))
+            })
+            .collect();
+        let Some(index) = children
+            .iter()
+            .position(|(node, _, _)| node.contains(target))
+        else {
             return false;
         };
-        if source == target || !root.visible_contains(source) || !root.visible_contains(target) {
-            return false;
-        }
-        let source_path = root.window_path(source).unwrap();
-        let target_path = root.window_path(target).unwrap();
-        *root.at_mut(&source_path).unwrap() = Node::Window(target.clone());
-        *root.at_mut(&target_path).unwrap() = Node::Window(source.clone());
-        true
+        let boundary = index.min(children.len() - 2);
+        let total: f64 = children.iter().map(|(_, w, _)| *w).sum();
+        let current: f64 = children[..=boundary]
+            .iter()
+            .map(|(_, w, _)| *w)
+            .sum::<f64>()
+            / total;
+        let sign = if matches!(direction, FocusDirection::Left | FocusDirection::Up) {
+            -1.0
+        } else {
+            1.0
+        };
+        self.set_seam_fraction_in_view(
+            &seam.path,
+            boundary,
+            selection,
+            current + f64::from(delta) / 100.0 * sign,
+        )
     }
 
     /// Set an exact split in basis points (5000 = 50%), clamped to 500–9500.
@@ -542,9 +572,153 @@ impl<T: Clone + PartialEq> Layout<T> {
         else {
             return false;
         };
-        let next = value.clamp(500, 9500);
+        let next = f64::from(value.clamp(500, 9500));
         let changed = *ratio != next;
         *ratio = next;
+        changed
+    }
+
+    /// Canonical aligned sibling weights, independent of binary storage.
+    pub fn split_weights(&self, path: &[usize]) -> Option<Vec<f64>> {
+        let node = self.root.as_ref()?.at(path)?;
+        let Node::Split { direction, .. } = node else {
+            return None;
+        };
+        Some(
+            node.aligned(*direction)
+                .into_iter()
+                .map(|(_, w, _)| w)
+                .collect(),
+        )
+    }
+
+    pub fn set_split_weights(&mut self, path: &[usize], weights: &[f64]) -> bool {
+        let Some(node) = self.root.as_mut().and_then(|root| root.at_mut(path)) else {
+            return false;
+        };
+        let Node::Split { direction, .. } = node else {
+            return false;
+        };
+        let axis = *direction;
+        let children = node.aligned(axis);
+        if children.len() != weights.len() || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+            return false;
+        }
+        let total: f64 = weights.iter().sum();
+        if !total.is_finite() {
+            return false;
+        }
+        if children
+            .iter()
+            .zip(weights)
+            .all(|((_, old, _), new)| (old - new / total).abs() < 1e-12)
+        {
+            return false;
+        }
+        *node = Node::weighted(
+            axis,
+            children
+                .into_iter()
+                .zip(weights)
+                .map(|((node, _, _), w)| (node, *w))
+                .collect(),
+        );
+        true
+    }
+
+    /// Resize a cumulative aligned-group boundary. Only its adjacent children
+    /// exchange space; unrelated sibling weights stay fixed (reference LAYOUT-02).
+    pub fn set_seam_position(&mut self, path: &[usize], boundary: usize, position: i32) -> bool {
+        self.set_seam_position_in_view(path, boundary, &[], position)
+    }
+
+    pub fn set_seam_position_in_view(
+        &mut self,
+        path: &[usize],
+        boundary: usize,
+        selection: &[T],
+        position: i32,
+    ) -> bool {
+        self.set_seam_fraction_in_view(path, boundary, selection, f64::from(position) / 10_000.0)
+    }
+
+    fn set_seam_fraction_in_view(
+        &mut self,
+        path: &[usize],
+        boundary: usize,
+        selection: &[T],
+        position: f64,
+    ) -> bool {
+        let Some(node) = self.root.as_ref().and_then(|root| root.at(path)) else {
+            return false;
+        };
+        let Node::Split { direction, .. } = node else {
+            return false;
+        };
+        let children = node.aligned(*direction);
+        let visible: Vec<_> = children
+            .iter()
+            .enumerate()
+            .filter(|(_, (child, _, _))| {
+                selection.is_empty() || selection.iter().any(|id| child.contains(id))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let Some((&left, &right)) = visible.get(boundary).zip(visible.get(boundary + 1)) else {
+            return false;
+        };
+        let mut weights: Vec<_> = children.iter().map(|(_, w, _)| *w).collect();
+        let total: f64 = visible.iter().map(|i| weights[*i]).sum();
+        let start: f64 = visible[..boundary].iter().map(|i| weights[*i]).sum();
+        let pair = weights[left] + weights[right];
+        let minimum = (total * 0.04).min(pair / 2.0);
+        let next = (position * total - start).clamp(minimum, pair - minimum);
+        if (next - weights[left]).abs() < 1e-12 {
+            return false;
+        }
+        weights[left] = next;
+        weights[right] = pair - next;
+        self.set_split_weights(path, &weights)
+    }
+
+    pub fn move_window_to_seam(&mut self, source: &T, group: &[usize], boundary: usize) -> bool {
+        let Some(path) = self.root.as_ref().and_then(|root| root.window_path(source)) else {
+            return false;
+        };
+        self.move_path_to_seam(&path, group, boundary)
+    }
+
+    pub fn move_tab_to_seam(&mut self, source: &[usize], group: &[usize], boundary: usize) -> bool {
+        let Some((_, parent)) = source.split_last() else {
+            return false;
+        };
+        if !matches!(
+            self.root.as_ref().and_then(|root| root.at(parent)),
+            Some(Node::Tabs { .. })
+        ) {
+            return false;
+        }
+        self.move_path_to_seam(source, group, boundary)
+    }
+
+    fn move_path_to_seam(&mut self, source: &[usize], group: &[usize], boundary: usize) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if root.at(source).is_none() || group.starts_with(source) {
+            return false;
+        }
+        let Some(target) = root.seam_target(group, boundary) else {
+            return false;
+        };
+        let (remaining, moved) = self.root.take().unwrap().detach(source);
+        let selected = moved.first_visible().clone();
+        let mut root = remaining.expect("seam outside source survives");
+        let changed = root.insert_seam(&target, moved);
+        if changed {
+            root.select(&selected);
+        }
+        self.root = Some(root);
         changed
     }
 
@@ -615,20 +789,78 @@ impl<T: Clone + PartialEq> Layout<T> {
         if selection.is_empty() {
             return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
         }
-        let Some((root, paths)) = root.filtered_view(selection) else {
+        let Some((filtered, paths)) = root.filtered_view(selection) else {
             return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
         };
-        let view = Self { root: Some(root) };
+        let view = Self {
+            root: Some(filtered),
+        };
         let mut scene = view.rectangles_with_tabs(width, height, margin, gap, tab_height);
-        for seam in &mut scene.seams {
-            if let Some((_, original)) = paths.iter().rev().find(|(path, _)| *path == seam.path) {
-                seam.path.clone_from(original);
-            }
-        }
         for bar in &mut scene.tab_bars {
             for tab in &mut bar.tabs {
                 if let Some((_, original)) = paths.iter().find(|(path, _)| *path == tab.path) {
                     tab.path.clone_from(original);
+                }
+            }
+        }
+        for seam in &mut scene.seams {
+            let Some(group) = view.root.as_ref().and_then(|root| root.at(&seam.path)) else {
+                continue;
+            };
+            let children = group.aligned(seam.direction);
+            let left = children[seam.boundary].0.first_visible().clone();
+            let right = children[seam.boundary + 1].0.first_visible().clone();
+            let mut original = root.selection_path(&[left.clone(), right]);
+            while !original.is_empty()
+                && matches!(root.at(&original[..original.len()-1]),
+                Some(Node::Split {direction,..}) if *direction == seam.direction)
+            {
+                original.pop();
+            }
+            let group = root.at(&original).unwrap();
+            let children: Vec<_> = group
+                .aligned(seam.direction)
+                .into_iter()
+                .filter(|(node, _, _)| selection.iter().any(|id| node.contains(id)))
+                .collect();
+            let Some(boundary) = children
+                .iter()
+                .position(|(node, _, _)| node.contains(&left))
+            else {
+                continue;
+            };
+            let total: f64 = children.iter().map(|(_, w, _)| *w).sum();
+            let share: f64 = children[..=boundary].iter().map(|(_, w, _)| *w).sum();
+            seam.path = original;
+            seam.boundary = boundary;
+            seam.ratio = (share / total * 10_000.0).round() as i32;
+            let mut rects: Vec<_> = scene
+                .windows
+                .iter()
+                .filter(|(id, _)| group.contains(id))
+                .map(|(_, r)| *r)
+                .collect();
+            for bar in &scene.tab_bars {
+                if bar.tabs.first().is_some_and(|tab| {
+                    tab.path
+                        .split_last()
+                        .is_some_and(|(_, parent)| parent.starts_with(&seam.path))
+                }) {
+                    rects.push(bar.bounds);
+                }
+            }
+            if let Some(bounds) = union_rects(&rects) {
+                seam.bounds = bounds;
+                seam.available = interval_coverage(&rects, seam.direction);
+                match seam.direction {
+                    SplitDirection::Right => {
+                        seam.rect.y = bounds.y;
+                        seam.rect.height = bounds.height;
+                    }
+                    SplitDirection::Below => {
+                        seam.rect.x = bounds.x;
+                        seam.rect.width = bounds.width;
+                    }
                 }
             }
         }
@@ -639,51 +871,62 @@ impl<T: Clone + PartialEq> Layout<T> {
     /// Window identities keep views stable when siblings move or close.
     pub fn zoom_in_windows(&self, selection: &[T], target: &T) -> Option<Vec<T>> {
         let root = self.root.as_ref()?;
-        let target_path = root.window_path(target)?;
-        let view_path = root.selection_path(selection);
-        if !selection.is_empty() && !selection.contains(target) {
+        if !root.contains(target) || (!selection.is_empty() && !selection.contains(target)) {
             return None;
         }
-        let child_path = target_path.get(..view_path.len() + 1)?;
-        if !child_path.starts_with(&view_path) {
-            return None;
-        }
-        let mut windows = Vec::new();
-        root.at(child_path)?.collect_windows(&mut windows);
-        if !selection.is_empty() {
-            windows.retain(|window| selection.contains(window));
-            let current = self.windows_in_selection(selection);
-            if windows.len() == current.len() {
-                return None;
+        let mut path = root.region_path(selection);
+        let current = if selection.is_empty() {
+            self.windows()
+        } else {
+            self.windows()
+                .into_iter()
+                .filter(|id| selection.contains(id))
+                .collect()
+        };
+        loop {
+            let node = root.at(&path)?;
+            let (child, relative) = node
+                .logical_children()
+                .into_iter()
+                .find(|(node, _)| node.contains(target))?;
+            path.extend(relative);
+            let mut windows = Vec::new();
+            child.collect_windows(&mut windows);
+            if !selection.is_empty() {
+                windows.retain(|id| selection.contains(id));
+            }
+            if windows.len() < current.len() {
+                return Some(windows);
             }
         }
-        (!windows.is_empty()).then_some(windows)
     }
 
-    /// Reveal the enclosing region. Arbitrary selections first reveal their
-    /// smallest common region; exact regions step to their parent. Root is [].
+    /// Reveal the smallest enclosing logical region, skipping binary storage spines.
     pub fn zoom_out_windows(&self, selection: &[T]) -> Option<Vec<T>> {
-        let root = self.root.as_ref()?;
         if selection.is_empty() {
             return None;
         }
-        let mut path = root.selection_path(selection);
+        let root = self.root.as_ref()?;
+        let path = root.region_path(selection);
         let mut windows = Vec::new();
         root.at(&path)?.collect_windows(&mut windows);
-        let current = self.windows_in_selection(selection);
-        if windows.len() == current.len() {
-            path.pop()?;
-            windows.clear();
-            root.at(&path)?.collect_windows(&mut windows);
+        let surviving = selection.iter().filter(|id| root.contains(id)).count();
+        let path = if windows.len() == surviving {
+            let mut regions = Vec::new();
+            root.regions(&mut Vec::new(), &mut regions);
+            regions
+                .into_iter()
+                .filter(|p| p.len() < path.len() && path.starts_with(p))
+                .max_by_key(Vec::len)?
+        } else {
+            path
+        };
+        if path.is_empty() {
+            return Some(Vec::new());
         }
-        Some(if path.is_empty() { Vec::new() } else { windows })
-    }
-
-    fn windows_in_selection(&self, selection: &[T]) -> Vec<T> {
-        self.windows()
-            .into_iter()
-            .filter(|window| selection.contains(window))
-            .collect()
+        windows.clear();
+        root.at(&path)?.collect_windows(&mut windows);
+        Some(windows)
     }
 
     /// Dock a window beside the smallest tree region enclosing the view.
@@ -730,21 +973,35 @@ impl<T: Clone + PartialEq> Layout<T> {
         if !selection.is_empty() && remaining_selection.is_empty() {
             return false;
         }
-        let destination_before_detach =
-            if selection.is_empty() && path.len() == 1 && matches!(root, Node::Split { .. }) {
-                vec![1 - path[0]]
-            } else {
-                root.selection_path(&remaining_selection)
-            };
-        if root.already_placed(path, &destination_before_detach, placement) {
-            return false;
-        }
+        let destination = if selection.is_empty() {
+            Vec::new()
+        } else {
+            root.selection_path(selection)
+        };
+        let axis = placement.axis().unwrap();
+        let node = root.at(&destination).unwrap();
+        let target = if matches!(node, Node::Split {direction, ..} if *direction == axis) {
+            root.seam_target(
+                &destination,
+                if placement.before() {
+                    0
+                } else {
+                    node.aligned(axis).len()
+                },
+            )
+        } else {
+            None
+        };
         let (remaining, moved) = self.root.take().unwrap().detach(path);
         let mut root = remaining.expect("non-root detach leaves a sibling");
-        let destination = root.selection_path(&remaining_selection);
         let selected = moved.first_visible().clone();
-        let target = root.at_mut(&destination).unwrap();
-        *target = Node::split_around(target.clone(), moved, placement);
+        if let Some(target) = target {
+            root.insert_seam(&target, moved);
+        } else {
+            let destination = root.selection_path(&remaining_selection);
+            let node = root.at_mut(&destination).unwrap();
+            *node = Node::split_around(node.clone(), moved, placement);
+        }
         root.select(&selected);
         self.root = Some(root);
         true
@@ -818,8 +1075,190 @@ impl<T: Clone + PartialEq> Layout<T> {
 }
 
 type ViewPaths = Vec<(Vec<usize>, Vec<usize>)>;
+type AlignedChild<T> = (Node<T>, f64, Vec<usize>);
+
+struct SeamTarget<T> {
+    direction: SplitDirection,
+    leaves: Vec<T>,
+    before: Vec<T>,
+}
 
 impl<T: Clone + PartialEq> Node<T> {
+    fn logical_children(&self) -> Vec<(Self, Vec<usize>)> {
+        match self {
+            Self::Window(_) => Vec::new(),
+            Self::Tabs { children, .. } => children
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.clone(), vec![i]))
+                .collect(),
+            Self::Split { direction, .. } => self
+                .aligned(*direction)
+                .into_iter()
+                .map(|(n, _, p)| (n, p))
+                .collect(),
+        }
+    }
+
+    fn regions(&self, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        out.push(path.clone());
+        for (child, p) in self.logical_children() {
+            let length = path.len();
+            path.extend(p);
+            child.regions(path, out);
+            path.truncate(length);
+        }
+    }
+
+    fn region_path(&self, selection: &[T]) -> Vec<usize> {
+        if selection.is_empty() {
+            return Vec::new();
+        }
+        let common = self.selection_path(selection);
+        let mut regions = Vec::new();
+        self.regions(&mut Vec::new(), &mut regions);
+        regions
+            .into_iter()
+            .filter(|p| common.starts_with(p))
+            .max_by_key(Vec::len)
+            .unwrap_or_default()
+    }
+
+    fn aligned(&self, axis: SplitDirection) -> Vec<AlignedChild<T>> {
+        fn collect<T: Clone + PartialEq>(
+            node: &Node<T>,
+            axis: SplitDirection,
+            weight: f64,
+            path: &mut Vec<usize>,
+            out: &mut Vec<AlignedChild<T>>,
+        ) {
+            if let Node::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } = node
+                && *direction == axis
+            {
+                let share = *ratio / 10_000.0;
+                path.push(0);
+                collect(first, axis, weight * share, path, out);
+                path.pop();
+                path.push(1);
+                collect(second, axis, weight * (1.0 - share), path, out);
+                path.pop();
+            } else {
+                out.push((node.clone(), weight, path.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, axis, 1.0, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn weighted(axis: SplitDirection, mut children: Vec<(Self, f64)>) -> Self {
+        if children.len() == 1 {
+            return children.pop().unwrap().0;
+        }
+        let total: f64 = children.iter().map(|(_, w)| w).sum();
+        let (first, weight) = children.remove(0);
+        Self::Split {
+            direction: axis,
+            ratio: (weight / total * 10_000.0).clamp(1e-8, 9999.99999999),
+            first: Box::new(first),
+            second: Box::new(Self::weighted(axis, children)),
+        }
+    }
+
+    fn seam_target(&self, path: &[usize], boundary: usize) -> Option<SeamTarget<T>> {
+        let node = self.at(path)?;
+        let Self::Split { direction, .. } = node else {
+            return None;
+        };
+        let children = node.aligned(*direction);
+        if boundary > children.len() {
+            return None;
+        }
+        let mut leaves = Vec::new();
+        let mut before = Vec::new();
+        for (index, (child, _, _)) in children.iter().enumerate() {
+            child.collect_windows(&mut leaves);
+            if index < boundary {
+                child.collect_windows(&mut before);
+            }
+        }
+        Some(SeamTarget {
+            direction: *direction,
+            leaves,
+            before,
+        })
+    }
+
+    fn tile_seam(&self, target: &T, placement: DropPlacement) -> Option<SeamTarget<T>> {
+        let axis = placement.axis()?;
+        let path = self.window_path(target)?;
+        let mut group = path.get(..path.len().checked_sub(1)?)?.to_vec();
+        if !matches!(self.at(&group), Some(Self::Split {direction, ..}) if *direction == axis) {
+            return None;
+        }
+        while !group.is_empty()
+            && matches!(self.at(&group[..group.len()-1]),
+              Some(Self::Split {direction, ..}) if *direction == axis)
+        {
+            group.pop();
+        }
+        let children = self.at(&group)?.aligned(axis);
+        let index = children
+            .iter()
+            .position(|(node, _, _)| node.contains(target))?;
+        self.seam_target(&group, index + usize::from(!placement.before()))
+    }
+
+    fn insert_seam(&mut self, target: &SeamTarget<T>, incoming: Self) -> bool {
+        let surviving: Vec<_> = target
+            .leaves
+            .iter()
+            .filter(|id| self.contains(id))
+            .cloned()
+            .collect();
+        if surviving.is_empty() {
+            return false;
+        }
+        let path = self.selection_path(&surviving);
+        let node = self.at_mut(&path).unwrap();
+        if matches!(node, Self::Split {direction, ..} if *direction == target.direction) {
+            let mut children: Vec<_> = node
+                .aligned(target.direction)
+                .into_iter()
+                .map(|(node, weight, _)| (node, weight))
+                .collect();
+            let index = children
+                .iter()
+                .position(|(node, _)| {
+                    let mut leaves = Vec::new();
+                    node.collect_windows(&mut leaves);
+                    leaves.iter().any(|id| !target.before.contains(id))
+                })
+                .unwrap_or(children.len());
+            let share = 1.0 / (children.len() + 1) as f64;
+            for (_, weight) in &mut children {
+                *weight *= 1.0 - share;
+            }
+            children.insert(index, (incoming, share));
+            *node = Self::weighted(target.direction, children);
+        } else {
+            let before = !surviving.iter().any(|id| target.before.contains(id));
+            let placement = match (target.direction, before) {
+                (SplitDirection::Right, true) => DropPlacement::Left,
+                (SplitDirection::Right, false) => DropPlacement::Right,
+                (SplitDirection::Below, true) => DropPlacement::Above,
+                (SplitDirection::Below, false) => DropPlacement::Below,
+            };
+            *node = Self::split_around(node.clone(), incoming, placement);
+        }
+        true
+    }
+
     // Return the common ancestor of surviving selected leaves, or root for a
     // root/stale view. No stored path can become stale after structural edits.
     fn selection_path(&self, selection: &[T]) -> Vec<usize> {
@@ -855,42 +1294,48 @@ impl<T: Clone + PartialEq> Node<T> {
             Self::Window(window) => selection
                 .contains(window)
                 .then(|| (self.clone(), vec![(Vec::new(), Vec::new())])),
-            Self::Split {
-                direction,
-                ratio,
-                first,
-                second,
-            } => {
-                match (
-                    first.filtered_view(selection),
-                    second.filtered_view(selection),
-                ) {
-                    (Some((first, first_paths)), Some((second, second_paths))) => {
-                        let mut paths = vec![(Vec::new(), Vec::new())];
-                        extend(&mut paths, first_paths, Some(0), 0);
-                        extend(&mut paths, second_paths, Some(1), 1);
-                        Some((
-                            Self::Split {
-                                direction: *direction,
-                                ratio: *ratio,
-                                first: Box::new(first),
-                                second: Box::new(second),
-                            },
-                            paths,
-                        ))
+            Self::Split { direction, .. } => {
+                fn build<T: Clone + PartialEq>(
+                    axis: SplitDirection,
+                    mut children: Vec<(Node<T>, f64, ViewPaths)>,
+                ) -> (Node<T>, ViewPaths) {
+                    if children.len() == 1 {
+                        let (node, _, paths) = children.pop().unwrap();
+                        return (node, paths);
                     }
-                    (Some((node, child_paths)), None) => {
-                        let mut paths = Vec::new();
-                        extend(&mut paths, child_paths, None, 0);
-                        Some((node, paths))
+                    let total: f64 = children.iter().map(|(_, w, _)| *w).sum();
+                    let (first, w, first_paths) = children.remove(0);
+                    let (second, second_paths) = build(axis, children);
+                    let mut paths = vec![(Vec::new(), Vec::new())];
+                    for (mut a, b) in first_paths {
+                        a.insert(0, 0);
+                        paths.push((a, b));
                     }
-                    (None, Some((node, child_paths))) => {
-                        let mut paths = Vec::new();
-                        extend(&mut paths, child_paths, None, 1);
-                        Some((node, paths))
+                    for (mut a, b) in second_paths {
+                        a.insert(0, 1);
+                        paths.push((a, b));
                     }
-                    (None, None) => None,
+                    (
+                        Node::Split {
+                            direction: axis,
+                            ratio: w / total * 10_000.0,
+                            first: Box::new(first),
+                            second: Box::new(second),
+                        },
+                        paths,
+                    )
                 }
+                let mut children = Vec::new();
+                for (child, weight, source_path) in self.aligned(*direction) {
+                    if let Some((child, paths)) = child.filtered_view(selection) {
+                        let paths = paths
+                            .into_iter()
+                            .map(|(a, b)| (a, source_path.iter().copied().chain(b).collect()))
+                            .collect();
+                        children.push((child, weight, paths));
+                    }
+                }
+                (!children.is_empty()).then(|| build(*direction, children))
             }
             Self::Tabs { children, active } => {
                 let mut retained: Vec<_> = children
@@ -1004,42 +1449,6 @@ impl<T: Clone + PartialEq> Node<T> {
         }
     }
 
-    // Follow an unaffected destination through container collapse and sibling
-    // index shifts caused by removing another subtree.
-    fn path_after_detach(&self, source: &[usize], destination: &[usize]) -> Vec<usize> {
-        let Some((&destination_index, destination_rest)) = destination.split_first() else {
-            return Vec::new();
-        };
-        let (&source_index, source_rest) =
-            source.split_first().expect("destination is outside source");
-        if source_index == destination_index {
-            let mut path = self
-                .at(&[source_index])
-                .unwrap()
-                .path_after_detach(source_rest, destination_rest);
-            path.insert(0, source_index);
-            return path;
-        }
-        let whole_child = source_rest.is_empty();
-        let child_count = match self {
-            Self::Split { .. } => 2,
-            Self::Tabs { children, .. } => children.len(),
-            Self::Window(_) => unreachable!(),
-        };
-        if whole_child && child_count == 2 {
-            return destination_rest.to_vec();
-        }
-        let mut path = destination_rest.to_vec();
-        let index = destination_index
-            - usize::from(
-                whole_child
-                    && matches!(self, Self::Tabs { .. })
-                    && source_index < destination_index,
-            );
-        path.insert(0, index);
-        path
-    }
-
     fn split_around(existing: Self, moved: Self, placement: DropPlacement) -> Self {
         let direction = if matches!(placement, DropPlacement::Left | DropPlacement::Right) {
             SplitDirection::Right
@@ -1053,7 +1462,7 @@ impl<T: Clone + PartialEq> Node<T> {
         };
         Self::Split {
             direction,
-            ratio: 5000,
+            ratio: 5000.0,
             first: Box::new(first),
             second: Box::new(second),
         }
@@ -1065,34 +1474,25 @@ impl<T: Clone + PartialEq> Node<T> {
             return (None, self);
         };
         match self {
-            Self::Split {
-                direction,
-                ratio,
-                first,
-                second,
-            } => {
-                let (remaining, moved, sibling) = if index == 0 {
-                    let (remaining, moved) = first.detach(rest);
-                    (remaining, moved, second)
-                } else {
-                    let (remaining, moved) = second.detach(rest);
-                    (remaining, moved, first)
-                };
-                let remaining = Some(match remaining {
-                    Some(child) => {
-                        let (first, second) = if index == 0 {
-                            (Box::new(child), sibling)
-                        } else {
-                            (sibling, Box::new(child))
-                        };
-                        Self::Split {
-                            direction,
-                            ratio,
-                            first,
-                            second,
-                        }
-                    }
-                    None => *sibling,
+            Self::Split { direction, .. } => {
+                let mut children = self.aligned(direction);
+                let index = children
+                    .iter()
+                    .position(|(_, _, p)| path.starts_with(p.as_slice()))
+                    .expect("source is a complete logical child or inside one");
+                let (child, weight, child_path) = children.remove(index);
+                let (remaining, moved) = child.detach(&path[child_path.len()..]);
+                if let Some(child) = remaining {
+                    children.insert(index, (child, weight, Vec::new()));
+                } else if !children.is_empty() {
+                    let neighbor = index.min(children.len() - 1);
+                    children[neighbor].1 += weight;
+                }
+                let remaining = (!children.is_empty()).then(|| {
+                    Self::weighted(
+                        direction,
+                        children.into_iter().map(|(node, w, _)| (node, w)).collect(),
+                    )
                 });
                 (remaining, moved)
             }
@@ -1157,70 +1557,6 @@ impl<T: Clone + PartialEq> Node<T> {
             },
             _ => Self::split_around(existing, node, placement),
         };
-    }
-
-    fn already_placed(
-        &self,
-        source: &[usize],
-        destination: &[usize],
-        placement: DropPlacement,
-    ) -> bool {
-        let Some((&index, parent_path)) = source.split_last() else {
-            return false;
-        };
-        let Some(Self::Split { direction, .. }) = self.at(parent_path) else {
-            return false;
-        };
-        let same_side = matches!(
-            (direction, index, placement),
-            (SplitDirection::Right, 0, DropPlacement::Left)
-                | (SplitDirection::Right, 1, DropPlacement::Right)
-                | (SplitDirection::Below, 0, DropPlacement::Above)
-                | (SplitDirection::Below, 1, DropPlacement::Below)
-        );
-        same_side
-            && destination.len() == source.len()
-            && destination[..parent_path.len()] == *parent_path
-            && destination[parent_path.len()] == 1 - index
-    }
-
-    fn resize_boundary_path(&self, target: &T, direction: FocusDirection) -> Option<Vec<usize>> {
-        if !self.visible_contains(target) {
-            return None;
-        }
-        match self {
-            Self::Window(_) => None,
-            Self::Tabs { children, active } => children[*active]
-                .resize_boundary_path(target, direction)
-                .map(|mut path| {
-                    path.insert(0, *active);
-                    path
-                }),
-            Self::Split {
-                direction: split,
-                first,
-                second,
-                ..
-            } => {
-                let index = usize::from(!first.visible_contains(target));
-                let child = if index == 0 { first } else { second };
-                if let Some(mut path) = child.resize_boundary_path(target, direction) {
-                    path.insert(0, index);
-                    return Some(path);
-                }
-                let same_axis = matches!(
-                    (split, direction),
-                    (
-                        SplitDirection::Right,
-                        FocusDirection::Left | FocusDirection::Right
-                    ) | (
-                        SplitDirection::Below,
-                        FocusDirection::Up | FocusDirection::Down
-                    )
-                );
-                same_axis.then(Vec::new)
-            }
-        }
     }
 
     fn contains(&self, target: &T) -> bool {
@@ -1320,7 +1656,7 @@ impl<T: Clone + PartialEq> Node<T> {
             Self::Window(existing) => {
                 *self = Self::Split {
                     direction,
-                    ratio: 5000,
+                    ratio: 5000.0,
                     first: Box::new(Self::Window(existing.clone())),
                     second: Box::new(Self::Window(window)),
                 };
@@ -1343,41 +1679,9 @@ impl<T: Clone + PartialEq> Node<T> {
     }
 
     fn remove(self, target: &T) -> Option<Self> {
-        match self {
-            Self::Window(window) => (window != *target).then_some(Self::Window(window)),
-            Self::Tabs { children, active } => {
-                let mut survivors = Vec::with_capacity(children.len());
-                let mut next_active = active;
-                for (index, child) in children.into_iter().enumerate() {
-                    if let Some(child) = child.remove(target) {
-                        survivors.push(child);
-                    } else if index < active {
-                        next_active -= 1;
-                    }
-                }
-                match survivors.len() {
-                    0 => None,
-                    1 => survivors.pop(),
-                    length => Some(Self::Tabs {
-                        children: survivors,
-                        active: next_active.min(length - 1),
-                    }),
-                }
-            }
-            Self::Split {
-                direction,
-                ratio,
-                first,
-                second,
-            } => match (first.remove(target), second.remove(target)) {
-                (Some(first), Some(second)) => Some(Self::Split {
-                    direction,
-                    ratio,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }),
-                (survivor, None) | (None, survivor) => survivor,
-            },
+        match self.window_path(target) {
+            Some(path) => self.detach(&path).0,
+            None => Some(self),
         }
     }
 
@@ -1481,88 +1785,167 @@ impl<T: Clone + PartialEq> Node<T> {
             path.pop();
             return;
         }
-        let Self::Split {
-            direction,
-            ratio,
-            first,
-            second,
-        } = self
-        else {
+        let Self::Split { direction, .. } = self else {
             if let Self::Window(window) = self {
                 scene.windows.push((window.clone(), bounds));
             }
             return;
         };
-        let (first_bounds, second_bounds) =
-            self.split_bounds(bounds, gap, *direction, *ratio, first, second);
-        let rect = match direction {
-            SplitDirection::Right => Rect {
-                x: first_bounds.x + first_bounds.width,
-                width: second_bounds.x - first_bounds.x - first_bounds.width,
-                ..bounds
-            },
-            SplitDirection::Below => Rect {
-                y: first_bounds.y + first_bounds.height,
-                height: second_bounds.y - first_bounds.y - first_bounds.height,
-                ..bounds
-            },
+        let children = self.aligned(*direction);
+        let length = match direction {
+            SplitDirection::Right => bounds.width,
+            SplitDirection::Below => bounds.height,
         };
-        scene.seams.push(SplitSeam {
-            path: path.clone(),
-            rect,
-            bounds,
-            direction: *direction,
-            ratio: *ratio,
-        });
-        path.push(0);
-        first.arrange(first_bounds, gap, tab_height, scene, path);
-        path.pop();
-        path.push(1);
-        second.arrange(second_bounds, gap, tab_height, scene, path);
-        path.pop();
-    }
-
-    fn split_bounds(
-        &self,
-        bounds: Rect,
-        gap: i32,
-        direction: SplitDirection,
-        ratio: i32,
-        first: &Self,
-        second: &Self,
-    ) -> (Rect, Rect) {
-        let (first_width, first_height) = first.minimum_size();
-        let (second_width, second_height) = second.minimum_size();
-        let (length, first_minimum, second_minimum) = match direction {
-            SplitDirection::Right => (bounds.width, first_width, second_width),
-            SplitDirection::Below => (bounds.height, first_height, second_height),
-        };
-        let minimum_length = first_minimum.saturating_add(second_minimum);
-        let gap = gap.min(length.saturating_sub(minimum_length).max(0));
-        let available = length - gap;
-        let desired = (i64::from(available) * i64::from(ratio) / 10_000) as i32;
-        let first_length = if available >= minimum_length {
-            desired.clamp(first_minimum, available - second_minimum)
-        } else {
-            desired
-        };
-        let second_length = available - first_length;
-        let mut first_bounds = bounds;
-        let mut second_bounds = bounds;
-        match direction {
-            SplitDirection::Right => {
-                first_bounds.width = first_length;
-                second_bounds.x += first_length + gap;
-                second_bounds.width = second_length;
+        let minimums: Vec<_> = children
+            .iter()
+            .map(|(child, _, _)| {
+                let (w, h) = child.minimum_size();
+                match direction {
+                    SplitDirection::Right => w,
+                    SplitDirection::Below => h,
+                }
+            })
+            .collect();
+        let minimum: i32 = minimums.iter().sum();
+        let gap = gap.min(length.saturating_sub(minimum).max(0) / (children.len() - 1) as i32);
+        let available = length - gap * (children.len() - 1) as i32;
+        let weights: Vec<_> = children.iter().map(|(_, w, _)| *w).collect();
+        let extents = distribute_extents(available, &weights, &minimums);
+        let mut offset = 0;
+        let mut extent = 0.0;
+        let mut share = 0.0;
+        for (index, ((child, weight, child_path), desired)) in
+            children.iter().zip(extents).enumerate()
+        {
+            extent += desired;
+            let end = if index + 1 == children.len() {
+                available
+            } else {
+                (extent + 1e-8).floor() as i32
+            };
+            let previous = offset - gap * index as i32;
+            let child_length = end - previous;
+            let mut child_bounds = bounds;
+            match direction {
+                SplitDirection::Right => {
+                    child_bounds.x += offset;
+                    child_bounds.width = child_length;
+                }
+                SplitDirection::Below => {
+                    child_bounds.y += offset;
+                    child_bounds.height = child_length;
+                }
             }
-            SplitDirection::Below => {
-                first_bounds.height = first_length;
-                second_bounds.y += first_length + gap;
-                second_bounds.height = second_length;
+            let original_length = path.len();
+            path.extend(child_path);
+            child.arrange(child_bounds, gap, tab_height, scene, path);
+            path.truncate(original_length);
+            share += weight;
+            offset += child_length;
+            if index + 1 < children.len() {
+                let rect = match direction {
+                    SplitDirection::Right => Rect {
+                        x: bounds.x + offset,
+                        width: gap,
+                        ..bounds
+                    },
+                    SplitDirection::Below => Rect {
+                        y: bounds.y + offset,
+                        height: gap,
+                        ..bounds
+                    },
+                };
+                scene.seams.push(SplitSeam {
+                    path: path.clone(),
+                    rect,
+                    bounds,
+                    direction: *direction,
+                    ratio: (share * 10_000.0).round() as i32,
+                    boundary: index,
+                    available,
+                });
+                offset += gap;
             }
         }
-        (first_bounds, second_bounds)
     }
+}
+
+fn interval_coverage(rects: &[Rect], axis: SplitDirection) -> i32 {
+    let mut intervals: Vec<_> = rects
+        .iter()
+        .map(|r| match axis {
+            SplitDirection::Right => (r.x, r.x + r.width),
+            SplitDirection::Below => (r.y, r.y + r.height),
+        })
+        .collect();
+    intervals.sort_unstable();
+    let mut total = 0;
+    let mut end = i32::MIN;
+    for (start, next) in intervals {
+        total += (next - start.max(end)).max(0);
+        end = end.max(next);
+    }
+    total
+}
+
+fn union_rects(rects: &[Rect]) -> Option<Rect> {
+    let first = *rects.first()?;
+    Some(rects.iter().skip(1).fold(first, |a, b| {
+        let x = a.x.min(b.x);
+        let y = a.y.min(b.y);
+        Rect {
+            x,
+            y,
+            width: (a.x + a.width).max(b.x + b.width) - x,
+            height: (a.y + a.height).max(b.y + b.height) - y,
+        }
+    }))
+}
+
+fn distribute_extents(total: i32, weights: &[f64], minimums: &[i32]) -> Vec<f64> {
+    let minimum: i32 = minimums.iter().sum();
+    if total < minimum {
+        return minimums
+            .iter()
+            .map(|m| f64::from(*m) * f64::from(total) / f64::from(minimum.max(1)))
+            .collect();
+    }
+    let mut fixed = vec![false; weights.len()];
+    let mut extents = vec![0.0; weights.len()];
+    loop {
+        let free: f64 = weights
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !fixed[*i])
+            .map(|(_, w)| *w)
+            .sum();
+        if free <= 0.0 {
+            break;
+        }
+        let left = f64::from(total)
+            - fixed
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v)
+                .map(|(i, _)| f64::from(minimums[i]))
+                .sum::<f64>();
+        let mut changed = false;
+        for i in 0..weights.len() {
+            extents[i] = if fixed[i] {
+                f64::from(minimums[i])
+            } else {
+                left * weights[i] / free
+            };
+            if !fixed[i] && extents[i] < f64::from(minimums[i]) - 1e-9 {
+                fixed[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    extents
 }
 
 #[cfg(test)]
@@ -1996,7 +2379,7 @@ mod tests {
                     for direction in [SplitDirection::Right, SplitDirection::Below] {
                         trees.push(Node::Split {
                             direction,
-                            ratio: 5000,
+                            ratio: 5000.0,
                             first: Box::new(first.clone()),
                             second: Box::new(second.clone()),
                         });
@@ -2022,7 +2405,7 @@ mod tests {
                 second,
                 ..
             } => {
-                assert!((500..=9500).contains(ratio));
+                assert!((0.0..10_000.0).contains(ratio));
                 assert_tree_invariants(first);
                 assert_tree_invariants(second);
             }
@@ -2315,8 +2698,8 @@ mod tests {
         assert!(layout.move_window(&1, &3, DropPlacement::Above));
         assert_eq!(visible(&layout), [2, 1, 3]);
         let rectangles = layout.rectangles(1000, 1000, 0);
-        assert_eq!(rectangles[1].1.y, 500);
-        assert_eq!(rectangles[2].1.y, 750);
+        assert_eq!(rectangles[1].1.y, 333);
+        assert_eq!(rectangles[2].1.y, 666);
         assert!(layout.move_window(&3, &1, DropPlacement::Tab));
         assert_eq!(visible(&layout), [2, 3]);
         assert_eq!(layout.cycle_tab(&3, false), Some(1));
@@ -2458,16 +2841,22 @@ mod tests {
         let seams = layout.rectangles_with_tabs(1000, 800, 8, 16, 24).seams;
         assert_eq!(
             seams.iter().map(|seam| seam.ratio).collect::<Vec<_>>(),
-            [5000, 9500]
+            [5000, 9600]
         );
-        assert!(layout.resize(&3, FocusDirection::Left, 45));
-        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        assert!(layout.resize(&3, FocusDirection::Left, 21));
+        assert_eq!(
+            layout.rectangles_with_tabs(1000, 800, 8, 16, 24).windows,
+            before.windows
+        );
         assert!(!layout.resize(&3, FocusDirection::Up, 5));
         assert!(!layout.resize(&99, FocusDirection::Left, 5));
         // The other child addresses the identical seam, not a different facing ancestor.
         assert!(layout.resize(&2, FocusDirection::Left, 5));
         assert!(layout.resize(&3, FocusDirection::Right, 5));
-        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        assert_eq!(
+            layout.rectangles_with_tabs(1000, 800, 8, 16, 24).windows,
+            before.windows
+        );
     }
 
     #[test]
@@ -2480,7 +2869,7 @@ mod tests {
         let seams = layout.rectangles_with_tabs(1000, 800, 0, 16, 24).seams;
         assert_eq!(
             seams.iter().map(|seam| seam.ratio).collect::<Vec<_>>(),
-            [4500, 5000]
+            [4625, 7125]
         );
         let before = layout.rectangles_with_tabs(1000, 800, 0, 16, 24);
         assert!(!layout.resize_in_view(&3, &[3], FocusDirection::Left, 5));
@@ -2494,43 +2883,6 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_swaps_keep_slot_sizes_and_reverse_exactly() {
-        let mut layout = nested_layout();
-        layout.set_split_ratio(&[], 3500);
-        layout.set_split_ratio(&[1], 7000);
-        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
-        assert!(layout.swap_windows(&1, &2));
-        let after = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
-        assert_eq!(after.seams, before.seams);
-        assert_eq!(
-            after
-                .windows
-                .iter()
-                .find(|(window, _)| *window == 2)
-                .unwrap()
-                .1,
-            before.windows[0].1
-        );
-        assert_eq!(
-            after
-                .windows
-                .iter()
-                .find(|(window, _)| *window == 1)
-                .unwrap()
-                .1,
-            before.windows[1].1
-        );
-        assert!(layout.swap_windows(&1, &2));
-        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
-        layout.insert_tab(4, Some(&2));
-        let before = format!("{:?}", layout.root);
-        assert!(!layout.swap_windows(&1, &2));
-        assert!(!layout.swap_windows(&1, &99));
-        assert!(!layout.swap_windows(&1, &1));
-        assert_eq!(format!("{:?}", layout.root), before);
-    }
-
-    #[test]
     fn exhaustive_view_seams_map_to_real_splits_and_resize_reversibly() {
         for root in small_trees(1, 4) {
             let layout = Layout { root: Some(root) };
@@ -2541,28 +2893,40 @@ mod tests {
                 let scene = layout.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11);
                 for seam in &scene.seams {
                     assert!(matches!(layout.root.as_ref().unwrap().at(&seam.path),
-                        Some(Node::Split { ratio, direction, .. }) if *ratio == seam.ratio && *direction == seam.direction));
+                        Some(Node::Split { direction, .. }) if *direction == seam.direction));
                     assert!(seam.rect.x >= seam.bounds.x && seam.rect.y >= seam.bounds.y);
                     assert!(seam.rect.x + seam.rect.width <= seam.bounds.x + seam.bounds.width);
                     assert!(seam.rect.y + seam.rect.height <= seam.bounds.y + seam.bounds.height);
                     let mut changed = layout.clone();
-                    assert!(changed.set_split_ratio(&seam.path, 5500));
-                    let updated =
+                    assert!(
+                        changed.set_seam_position_in_view(
+                            &seam.path,
+                            seam.boundary,
+                            &selection,
+                            seam.ratio + 100
+                        ),
+                        "selection={selection:?}, seam={seam:?}, root={:?}",
+                        layout.root
+                    );
+                    assert_layout_invariants(&changed);
+                    changed.set_seam_position_in_view(
+                        &seam.path,
+                        seam.boundary,
+                        &selection,
+                        seam.ratio,
+                    );
+                    let restored =
                         changed.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11);
-                    assert_eq!(
-                        updated
-                            .seams
-                            .iter()
-                            .filter(|entry| entry.path == seam.path)
-                            .map(|entry| entry.ratio)
-                            .collect::<Vec<_>>(),
-                        [5500]
-                    );
-                    assert!(changed.set_split_ratio(&seam.path, 5000));
-                    assert_eq!(
-                        changed.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11),
-                        scene
-                    );
+                    for ((id, before), (after_id, after)) in
+                        scene.windows.iter().zip(&restored.windows)
+                    {
+                        assert_eq!(id, after_id);
+                        assert!((before.x - after.x).abs() <= 1 && (before.y - after.y).abs() <= 1);
+                        assert!(
+                            (before.width - after.width).abs() <= 1
+                                && (before.height - after.height).abs() <= 1
+                        );
+                    }
                 }
                 for (target, _) in &scene.windows {
                     for (minus, plus) in [
@@ -2573,8 +2937,10 @@ mod tests {
                         let resized = changed.resize_in_view(target, &selection, minus, 5);
                         assert_eq!(changed.resize_in_view(target, &selection, plus, 5), resized);
                         assert_eq!(
-                            changed.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11),
-                            scene
+                            changed
+                                .rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11)
+                                .windows,
+                            scene.windows
                         );
                     }
                 }
@@ -2583,32 +2949,18 @@ mod tests {
     }
 
     #[test]
-    fn dropping_a_panel_back_into_its_existing_side_preserves_its_size() {
+    fn re_docking_at_the_existing_side_uses_reference_incoming_share() {
         let mut layout = Layout::default();
         layout.insert(1, None, SplitDirection::Right);
         layout.insert(2, Some(&1), SplitDirection::Right);
         assert!(layout.set_split_ratio(&[], 7300));
-        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
-        assert!(!layout.move_window(&1, &2, DropPlacement::Left));
-        assert!(!layout.move_window(&2, &1, DropPlacement::Right));
-        assert!(!layout.dock_window(&1, &[], DropPlacement::Left));
-        assert!(!layout.dock_window(&2, &[], DropPlacement::Right));
-        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
-        layout.insert(3, Some(&2), SplitDirection::Right);
-        assert!(layout.set_split_ratio(&[1], 3700));
-        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
-        assert!(!layout.move_window(&2, &3, DropPlacement::Left));
-        assert!(!layout.dock_window(&2, &[2, 3], DropPlacement::Left));
-        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
-        // A target inside a larger sibling group is a genuine reparent, not a no-op.
         assert!(layout.move_window(&1, &2, DropPlacement::Left));
-        assert_ne!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
-        let mut tabs = Layout::default();
-        tabs.insert_tab(1, None);
-        tabs.insert_tab(2, Some(&1));
-        tabs.insert_tab(3, Some(&1));
-        assert!(tabs.dock_tab_at(&[2], &[], DropPlacement::Left));
-        assert_eq!(tabs.windows().len(), 3);
+        assert_eq!(layout.rectangles(1000, 800, 0)[0].1.width, 500);
+        assert!(layout.dock_window(&2, &[], DropPlacement::Right));
+        assert_eq!(layout.rectangles(1000, 800, 0)[1].1.width, 500);
+        let before = layout.rectangles(1000, 800, 0);
+        assert!(!layout.move_window(&1, &1, DropPlacement::Left));
+        assert_eq!(layout.rectangles(1000, 800, 0), before);
     }
 
     #[test]
@@ -2651,9 +3003,9 @@ mod tests {
         let rectangles = layout.rectangles(2000, 1000, 0);
         assert_eq!(rectangles[0].1.width, 700);
         assert!(layout.resize(&2, FocusDirection::Left, i32::MAX));
-        assert_eq!(layout.rectangles(1000, 1000, 0)[0].1.width, 50);
+        assert_eq!(layout.rectangles(1000, 1000, 0)[0].1.width, 40);
         assert!(layout.resize(&2, FocusDirection::Left, i32::MIN));
-        assert_eq!(layout.rectangles(1000, 1000, 0)[0].1.width, 950);
+        assert_eq!(layout.rectangles(1000, 1000, 0)[0].1.width, 960);
         layout.insert_tab(4, Some(&2));
         assert!(!layout.resize(&2, FocusDirection::Left, 5));
     }

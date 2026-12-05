@@ -134,7 +134,7 @@ def foreign_focus_window():
         x11.XCloseDisplay(display)
 
 
-def smoke(binary, config, launch_key, directory, screenshots=None):
+def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_layout=False):
     directory.mkdir(mode=0o700)
     local_config = directory / "config.toml"
     local_config.write_text(config.read_text())
@@ -241,6 +241,55 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             half_width = (width - 2 * margin - gap) // 2 - 2 * border
             wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
                        "new window uses configured horizontal placement")
+            if reference_layout:
+                # Check the weighted TypeScript layout rules with real clients.
+                key(launch_key)
+                wait_until(lambda: enters(2), "third reference column")
+
+                def widths_match(expected):
+                    return all(client_size(index) and abs(client_size(index)[0] - outer + 2 * border) <= 1
+                               for index, outer in expected.items())
+
+                available = width - 2 * margin - 2 * gap
+                wait_until(lambda: widths_match({0: available / 2, 1: available / 4, 2: available / 4}),
+                           "explicit split halves only focused column")
+                capture("reference-three-columns")
+                key("ctrl+alt+Left")
+                key("ctrl+alt+h")
+                wait_until(lambda: widths_match({0: available / 3, 1: available / 3, 2: available / 3}),
+                           "middle column re-docks left with reference one-third incoming share")
+                key("ctrl+alt+shift+Right")
+                share = 1 / 3 + 0.05
+                wait_until(lambda: widths_match({1: available * share, 0: available * (1 / 3 - 0.05),
+                                                 2: available / 3}),
+                           "three-column seam resize changes only adjacent pair")
+                capture("reference-adjacent-resize")
+                seam = margin + client_size(1)[0] + 2 * border + gap // 2
+                drag((seam, height // 2), (seam + 12, height // 2))
+                wait_until(lambda: widths_match({1: available * share + 12,
+                                                 0: available * (1 / 3 - 0.05) - 12,
+                                                 2: available / 3}),
+                           "multi-column mouse resize follows pointer pixels and leaves third column unchanged")
+                drag((seam + 12, height // 2), (seam, height // 2))
+                wait_until(lambda: widths_match({1: available * share, 0: available * (1 / 3 - 0.05),
+                                                 2: available / 3}),
+                           "reverse mouse seam drag restores three-column proportions")
+                # The middle column's share goes to its next neighbor, not all columns.
+                pids = [int(pid) for pid in (directory / "launch-order").read_text().splitlines()]
+                os.kill(pids[0], signal.SIGTERM)
+                available_two = width - 2 * margin - gap
+                wait_until(lambda: widths_match({1: available_two * share, 2: available_two * (1 - share)}),
+                           "closing middle column transfers weight to next neighbor")
+                key("ctrl+alt+l")
+                wait_until(lambda: widths_match({1: available_two / 2, 2: available_two / 2}),
+                           "keyboard re-dock applies same equal-share placement after removal")
+                capture("reference-removed-and-moved")
+                close_window(window)
+                returncode = process.wait(timeout=8)
+                if returncode:
+                    raise RuntimeError(f"Reference compositor exit code: {returncode}")
+                return {"input_modifier": input_modifier, "clients": len(client_logs()),
+                        "reference_layout": True, "clean_exit": returncode}
             # Keyboard zoom follows focus even when the pointer rests elsewhere.
             # Test the physical shifted + key and keypad keys as well as bare =.
             split_sizes = (client_size(0), client_size(1))
@@ -361,6 +410,7 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             original_size = wait_until(lambda: client_size(1) if client_size(1)
                                       and client_size(1)[0] == expected_width else None,
                                       "client acknowledges resized output")
+            original_pair = (client_size(1), client_size(2))
             key("ctrl+alt+shift+Right")
             grown_size = wait_until(lambda: client_size(1) if client_size(1)
                                     and client_size(1)[0] > original_size[0] else None,
@@ -380,11 +430,14 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
                                      "sibling acknowledges unequal slot size")
             lost_focus = focus_count(1, False)
             key("ctrl+alt+l")
-            wait_until(lambda: client_size(1) == narrow_size and client_size(2) == grown_size,
-                       "keyboard move swaps unequal slots without resetting proportions")
+            wait_until(lambda: client_size(1) == original_pair[1] and client_size(2) == original_pair[0],
+                       "keyboard re-docking gives incoming panel an equal share")
             key("ctrl+alt+h")
+            wait_until(lambda: (client_size(1), client_size(2)) == original_pair,
+                       "reverse re-docking restores order with reference equal shares")
+            key("ctrl+alt+shift+Right")
             wait_until(lambda: client_size(1) == grown_size and client_size(2) == narrow_size,
-                       "inverse keyboard move restores exact panel geometry")
+                       "resize remains available after re-docking")
             if focus_count(1, False) != lost_focus:
                 raise RuntimeError("Keyboard movement lost focus on the moved panel")
             # A plain gap drag resizes the existing seam, with Escape rolling it back.
@@ -624,6 +677,8 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "config.nested.toml",
                         help="default-bindings config to exercise before the remapped configuration")
     parser.add_argument("--screenshots", type=Path, help="save review screenshots (requires ImageMagick import)")
+    parser.add_argument("--reference-layout-only", action="store_true",
+                        help="only run weighted-column reference parity scenarios")
     parser.add_argument("--client", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.client:
@@ -642,6 +697,13 @@ def main():
         parser.error("build the compositor first with cargo build --locked")
     with tempfile.TemporaryDirectory(prefix="fractalwm-smoke-") as temporary:
         directory = Path(temporary)
+        if arguments.reference_layout_only:
+            results = [smoke(arguments.binary.resolve(), config, "ctrl+alt+Return", directory / name,
+                             arguments.screenshots, reference_layout=True)
+                       for name, config in [("reference-nested", ROOT / "config.nested.toml"),
+                                            ("reference-meta", ROOT / "config.example.toml")]]
+            print(json.dumps({"result": "passed", "scenarios": results}, indent=2))
+            return
         results = [smoke(arguments.binary.resolve(), arguments.config.resolve(),
                          "ctrl+alt+Return", directory / "defaults", arguments.screenshots)]
         remapped = directory / "remapped.toml"
@@ -651,7 +713,7 @@ def main():
                              "ctrl+alt+Return", directory / "meta", arguments.screenshots))
         print(json.dumps({"result": "passed", "scenarios": results, "checks": [
             "horizontal and vertical configured new-window placement", "drag-created tabs and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
-            "reversible split resizing and shrinking", "unequal-slot keyboard move geometry and focus preservation",
+            "reversible split resizing and shrinking", "reference equal-share keyboard re-docking and focus preservation",
             "framed resize excludes hidden boundaries", "live seam resizing and Escape rollback",
             "host focus-loss gesture rollback and modifier recovery",
             "fullscreen and layout restoration",
