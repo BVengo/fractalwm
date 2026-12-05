@@ -14,9 +14,7 @@ use smithay::{
 use crate::{
     CalloopData, Compositor,
     decorations::{DecorationElement, DecorationRenderer},
-    state::InsertMode,
 };
-use fractal_core::SplitDirection;
 
 pub fn init_winit(
     event_loop: &mut EventLoop<CalloopData>,
@@ -27,7 +25,7 @@ pub fn init_winit(
 
     let (mut backend, winit) = winit::init()?;
 
-    backend.window().set_title(window_title(state.insert_mode));
+    backend.window().set_title("FractalWM");
 
     let mode = Mode {
         size: backend.window_size(),
@@ -77,8 +75,6 @@ pub fn init_winit(
                     state.arrange();
                 }
                 WinitEvent::Input(event) => {
-                    let previous_direction = state.insert_mode;
-
                     state.process_input_event(event);
 
                     backend
@@ -88,9 +84,6 @@ pub fn init_winit(
                         } else {
                             CursorIcon::Default
                         });
-                    if state.insert_mode != previous_direction {
-                        backend.window().set_title(window_title(state.insert_mode));
-                    }
                 }
                 WinitEvent::Redraw => {
                     if let Err(error) = render_frame(
@@ -130,14 +123,6 @@ pub fn init_winit(
         })?;
 
     Ok(())
-}
-
-fn window_title(mode: InsertMode) -> &'static str {
-    match mode {
-        InsertMode::Split(SplitDirection::Right) => "FractalWM | next window: split right",
-        InsertMode::Split(SplitDirection::Below) => "FractalWM | next window: split below",
-        InsertMode::Tab => "FractalWM | next window: tab",
-    }
 }
 
 fn render_frame(

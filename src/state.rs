@@ -29,14 +29,8 @@ use crate::{
     config::Config,
     launcher::{LaunchCommand, Launcher},
 };
-use fractal_core::{FocusDirection, Layout, SplitDirection};
+use fractal_core::{FocusDirection, Layout};
 use smithay::input::keyboard::Keycode;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InsertMode {
-    Split(SplitDirection),
-    Tab,
-}
 
 pub struct Compositor {
     pub start_time: std::time::Instant,
@@ -46,7 +40,6 @@ pub struct Compositor {
     pub space: Space<Window>,
     pub(crate) layout: Layout<Window>,
     pub(crate) fullscreen_window: Option<Window>,
-    pub(crate) insert_mode: InsertMode,
     pub(crate) config: Config,
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
     pub(crate) intercepted_keys: Vec<Keycode>,
@@ -115,7 +108,6 @@ impl Compositor {
             space,
             layout,
             fullscreen_window: None,
-            insert_mode: InsertMode::Split(SplitDirection::Right),
             config,
             text: std::cell::RefCell::new(crate::text::TextRenderer::new()?),
             intercepted_keys: Vec::new(),
@@ -304,15 +296,11 @@ impl Compositor {
         let focused_window = self.focused_window();
         let window = Window::new_wayland_window(surface);
 
-        match self.insert_mode {
-            InsertMode::Split(direction) => {
-                self.layout
-                    .insert(window.clone(), focused_window.as_ref(), direction);
-            }
-            InsertMode::Tab => self
-                .layout
-                .insert_tab(window.clone(), focused_window.as_ref()),
-        }
+        self.layout.insert(
+            window.clone(),
+            focused_window.as_ref(),
+            self.config.layout.new_window.direction(),
+        );
         // New windows become visible and focused in the preserved tiled layout.
         if self.fullscreen_window.is_some() {
             self.set_fullscreen(None);

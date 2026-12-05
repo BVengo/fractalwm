@@ -10,14 +10,11 @@ use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    SplitRight,
-    SplitBelow,
     Launch,
     FocusLeft,
     FocusRight,
     FocusUp,
     FocusDown,
-    TabNew,
     TabNext,
     TabPrevious,
     ReloadConfig,
@@ -29,14 +26,11 @@ pub enum Action {
 }
 
 const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
-    ("split_right", Action::SplitRight, "Ctrl+Alt+H"),
-    ("split_below", Action::SplitBelow, "Ctrl+Alt+V"),
     ("launch", Action::Launch, "Ctrl+Alt+Return"),
     ("focus_left", Action::FocusLeft, "Ctrl+Alt+Left"),
     ("focus_right", Action::FocusRight, "Ctrl+Alt+Right"),
     ("focus_up", Action::FocusUp, "Ctrl+Alt+Up"),
     ("focus_down", Action::FocusDown, "Ctrl+Alt+Down"),
-    ("tab_new", Action::TabNew, "Ctrl+Alt+T"),
     ("tab_next", Action::TabNext, "Ctrl+Alt+Page_Down"),
     ("tab_previous", Action::TabPrevious, "Ctrl+Alt+Page_Up"),
     ("reload_config", Action::ReloadConfig, "Ctrl+Alt+R"),
@@ -46,6 +40,32 @@ const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
     ("resize_down", Action::ResizeDown, "Ctrl+Alt+Shift+Down"),
     ("fullscreen", Action::Fullscreen, "Ctrl+Alt+F"),
 ];
+
+/// The fixed split used whenever a new application window opens.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NewWindowPlacement {
+    /// Place the new window to the right of the focused tile.
+    #[default]
+    Horizontal,
+    /// Place the new window below the focused tile.
+    Vertical,
+}
+
+impl NewWindowPlacement {
+    pub fn direction(self) -> fractal_core::SplitDirection {
+        match self {
+            Self::Horizontal => fractal_core::SplitDirection::Right,
+            Self::Vertical => fractal_core::SplitDirection::Below,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LayoutSettings {
+    pub new_window: NewWindowPlacement,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Binding {
@@ -126,6 +146,13 @@ pub struct Keybindings(Vec<(Action, Binding)>);
 
 impl Keybindings {
     fn compile(mut overrides: BTreeMap<String, String>) -> Result<Self, String> {
+        for removed in ["split_right", "split_below", "tab_new"] {
+            if overrides.contains_key(removed) {
+                return Err(format!(
+                    "keybindings.{removed} was removed: configure [layout] new_window = \"horizontal\" or \"vertical\" for new windows; drag windows and tabs to organize existing layouts"
+                ));
+            }
+        }
         let mut bindings = Vec::new();
         for &(name, action, default) in DEFAULT_BINDINGS {
             let shortcut = overrides.remove(name).unwrap_or_else(|| default.to_owned());
@@ -201,6 +228,7 @@ impl Default for Appearance {
 pub struct Config {
     source: Option<ConfigSource>,
     pub appearance: Appearance,
+    pub layout: LayoutSettings,
     pub keybindings: Keybindings,
 }
 
@@ -214,6 +242,7 @@ struct ConfigSource {
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
     appearance: Appearance,
+    layout: LayoutSettings,
     keybindings: BTreeMap<String, String>,
 }
 
@@ -222,6 +251,7 @@ impl Default for Config {
         Self {
             source: None,
             appearance: Appearance::default(),
+            layout: LayoutSettings::default(),
             keybindings: Keybindings::compile(BTreeMap::new()).expect("valid default bindings"),
         }
     }
@@ -309,6 +339,7 @@ impl Config {
         Ok(Self {
             source: None,
             appearance: raw.appearance,
+            layout: raw.layout,
             keybindings: Keybindings::compile(raw.keybindings)?,
         })
     }
@@ -435,6 +466,57 @@ mod tests {
     }
 
     #[test]
+    fn placement_is_fixed_configured_and_reloadable() {
+        assert_eq!(
+            Config::default().layout.new_window,
+            NewWindowPlacement::Horizontal
+        );
+        assert_eq!(
+            Config::parse("").unwrap().layout.new_window.direction(),
+            fractal_core::SplitDirection::Right
+        );
+        let file = TemporaryConfig::new();
+        file.write("[layout]\nnew_window = 'vertical'");
+        let config = Config::load(Some(&file.path)).unwrap();
+        assert_eq!(
+            config.layout.new_window.direction(),
+            fractal_core::SplitDirection::Below
+        );
+        file.write("[layout]\nnew_window = 'horizontal'");
+        let updated = config.reload().unwrap();
+        assert_eq!(updated.layout.new_window, NewWindowPlacement::Horizontal);
+        assert_eq!(config.layout.new_window, NewWindowPlacement::Vertical);
+        file.write("[layout]\nnew_window = 'tabs'");
+        assert!(updated.reload().is_err());
+        assert_eq!(updated.layout.new_window, NewWindowPlacement::Horizontal);
+        for key in [Keysym::H, Keysym::V, Keysym::T] {
+            assert_eq!(updated.keybindings.action(&modifiers(), key), None);
+        }
+    }
+
+    #[test]
+    fn invalid_placement_and_removed_mode_shortcuts_have_clear_errors() {
+        for source in [
+            "[layout]\nnew_window = 'tab'",
+            "[layout]\nnew_window = 'Horizontal'",
+            "[layout]\nnew_window = 1",
+            "[layout]\nnew_windows = 'vertical'",
+        ] {
+            assert!(Config::parse(source).is_err(), "accepted {source}");
+        }
+        for removed in ["split_right", "split_below", "tab_new"] {
+            for binding in ["Ctrl+Alt+T", ""] {
+                let error =
+                    Config::parse(&format!("[keybindings]\n{removed} = '{binding}'")).unwrap_err();
+                assert!(error.contains(removed));
+                assert!(error.contains("was removed"));
+                assert!(error.contains("[layout] new_window"));
+                assert!(error.contains("drag windows and tabs"));
+            }
+        }
+    }
+
+    #[test]
     fn shipped_configuration_is_valid() {
         Config::parse(include_str!("../config.example.toml")).unwrap();
     }
@@ -522,8 +604,8 @@ mod tests {
         assert_eq!(config.appearance.gap, 8);
         assert_eq!(config.appearance.margin, 16);
         assert_eq!(
-            config.keybindings.action(&modifiers(), Keysym::H),
-            Some(Action::SplitRight)
+            config.keybindings.action(&modifiers(), Keysym::F),
+            Some(Action::Fullscreen)
         );
         assert_eq!(config.keybindings.action(&modifiers(), Keysym::Left), None);
         assert_eq!(
@@ -542,7 +624,7 @@ mod tests {
             shift: true,
             ..modifiers()
         };
-        assert_eq!(config.keybindings.action(&shifted, Keysym::H), None);
+        assert_eq!(config.keybindings.action(&shifted, Keysym::F), None);
     }
 
     #[test]
@@ -559,7 +641,7 @@ mod tests {
             "[appearance]\nbackground = [0.0, 0.0, 0.0, 2.0]",
             "[appearance]\nbackground = [nan, 0.0, 0.0, 1.0]",
             "[keybindings]\nunknown = 'Alt+X'",
-            "[keybindings]\nlaunch = 'Ctrl+Alt+h'",
+            "[keybindings]\nlaunch = 'Ctrl+Alt+f'",
             "[keybindings]\nlaunch = 'Ctrl+Bogus+Return'",
             "[keybindings]\nlaunch = 'Ctrl+Ctrl+X'",
             "[keybindings]\nlaunch = 'Ctrl+NotARealKey'",

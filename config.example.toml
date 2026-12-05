@@ -9,6 +9,13 @@
 # belong to the application:
 # cargo run --locked -- --config ./config.example.toml --command foot --title Fractal
 
+# New application windows always split the focused tile using this fixed policy.
+# "horizontal": side by side, new window to the right (default).
+# "vertical": stacked, new window below. Drag windows to reorganize or form tabs.
+# Reloading changes placement for future windows and preserves the existing tree.
+[layout]
+new_window = "horizontal"
+
 # Spacing uses compositor logical pixels. Margin is the output's outer padding;
 # gap is the space between tiles. Both must be nonnegative and shrink on small outputs.
 [appearance]
@@ -35,14 +42,11 @@ tab_active_text = [0.95, 0.97, 1.0, 1.0]
 # Bindings require exact modifiers, ignoring Caps Lock and Num Lock.
 # Use an empty string to disable an action. Duplicate shortcuts are rejected.
 [keybindings]
-split_right = "Ctrl+Alt+H"
-split_below = "Ctrl+Alt+V"
 launch = "Ctrl+Alt+Return"
 focus_left = "Ctrl+Alt+Left"
 focus_right = "Ctrl+Alt+Right"
 focus_up = "Ctrl+Alt+Up"
 focus_down = "Ctrl+Alt+Down"
-tab_new = "Ctrl+Alt+T"
 tab_next = "Ctrl+Alt+Page_Down"
 tab_previous = "Ctrl+Alt+Page_Up"
 reload_config = "Ctrl+Alt+R"

@@ -11,11 +11,8 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use crate::{
-    config::Action,
-    state::{Compositor, InsertMode},
-};
-use fractal_core::{FocusDirection, SplitDirection};
+use crate::{config::Action, state::Compositor};
+use fractal_core::FocusDirection;
 
 impl Compositor {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -73,13 +70,6 @@ impl Compositor {
                 );
 
                 match shortcut.flatten() {
-                    Some(Action::SplitRight) => {
-                        self.insert_mode = InsertMode::Split(SplitDirection::Right)
-                    }
-                    Some(Action::SplitBelow) => {
-                        self.insert_mode = InsertMode::Split(SplitDirection::Below)
-                    }
-                    Some(Action::TabNew) => self.insert_mode = InsertMode::Tab,
                     Some(Action::Launch) => {
                         if let Err(error) = self.launch_window() {
                             tracing::warn!(%error, "Could not launch application");
