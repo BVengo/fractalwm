@@ -163,6 +163,17 @@ pub struct Appearance {
     pub gap: i32,
     pub margin: i32,
     pub background: [f32; 4],
+    pub border_width: i32,
+    pub border_passive: [f32; 4],
+    pub border_selected: [f32; 4],
+    pub border_active: [f32; 4],
+    pub tab_height: i32,
+    pub tab_padding: i32,
+    pub tab_background: [f32; 4],
+    pub tab_selected: [f32; 4],
+    pub tab_active: [f32; 4],
+    pub tab_text: [f32; 4],
+    pub tab_active_text: [f32; 4],
 }
 
 impl Default for Appearance {
@@ -171,6 +182,17 @@ impl Default for Appearance {
             gap: 16,
             margin: 16,
             background: [0.1, 0.1, 0.1, 1.0],
+            border_width: 2,
+            border_passive: [0.24, 0.27, 0.32, 1.0],
+            border_selected: [0.53, 0.63, 0.76, 1.0],
+            border_active: [0.36, 0.69, 0.95, 1.0],
+            tab_height: 28,
+            tab_padding: 8,
+            tab_background: [0.15, 0.17, 0.21, 1.0],
+            tab_selected: [0.27, 0.32, 0.40, 1.0],
+            tab_active: [0.22, 0.36, 0.49, 1.0],
+            tab_text: [0.72, 0.76, 0.83, 1.0],
+            tab_active_text: [0.95, 0.97, 1.0, 1.0],
         }
     }
 }
@@ -252,18 +274,37 @@ impl Config {
 
     fn parse(source: &str) -> Result<Self, String> {
         let raw: RawConfig = toml::from_str(source).map_err(|error| error.to_string())?;
-        if raw.appearance.gap < 0 || raw.appearance.margin < 0 {
-            return Err("appearance.gap and appearance.margin must be nonnegative".into());
+        let appearance = &raw.appearance;
+        for (name, value) in [
+            ("gap", appearance.gap),
+            ("margin", appearance.margin),
+            ("border_width", appearance.border_width),
+            ("tab_height", appearance.tab_height),
+            ("tab_padding", appearance.tab_padding),
+        ] {
+            if value < 0 {
+                return Err(format!("appearance.{name} must be nonnegative"));
+            }
         }
-        if raw
-            .appearance
-            .background
-            .iter()
-            .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
-        {
-            return Err(
-                "appearance.background must contain four finite values between 0 and 1".into(),
-            );
+        for (name, color) in [
+            ("background", appearance.background),
+            ("border_passive", appearance.border_passive),
+            ("border_selected", appearance.border_selected),
+            ("border_active", appearance.border_active),
+            ("tab_background", appearance.tab_background),
+            ("tab_selected", appearance.tab_selected),
+            ("tab_active", appearance.tab_active),
+            ("tab_text", appearance.tab_text),
+            ("tab_active_text", appearance.tab_active_text),
+        ] {
+            if color
+                .iter()
+                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+            {
+                return Err(format!(
+                    "appearance.{name} must contain four finite values between 0 and 1"
+                ));
+            }
         }
         Ok(Self {
             source: None,
@@ -422,6 +463,33 @@ mod tests {
     }
 
     #[test]
+    fn appearance_overrides_keep_unspecified_values_and_validate_each_color() {
+        let config = Config::parse("[appearance]\nborder_width = 0\ntab_height = 42\ntab_padding = 12\nborder_active = [0.2, 0.3, 0.4, 0.5]").unwrap();
+        assert_eq!(config.appearance.border_width, 0);
+        assert_eq!(config.appearance.tab_height, 42);
+        assert_eq!(config.appearance.tab_padding, 12);
+        assert_eq!(config.appearance.border_active, [0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(
+            config.appearance.border_passive,
+            Appearance::default().border_passive
+        );
+        for color in [
+            "background",
+            "border_passive",
+            "border_selected",
+            "border_active",
+            "tab_background",
+            "tab_selected",
+            "tab_active",
+            "tab_text",
+            "tab_active_text",
+        ] {
+            let source = format!("[appearance]\n{color} = [0.0, 0.0, nan, 1.0]");
+            assert!(Config::parse(&source).unwrap_err().contains(color));
+        }
+    }
+
+    #[test]
     fn shifted_tab_matches_xkb_symbol_and_requires_shift() {
         let config = Config::parse("[keybindings]\ntab_previous = 'Ctrl+Alt+Shift+Tab'").unwrap();
         let shifted = ModifiersState {
@@ -483,6 +551,11 @@ mod tests {
             "[apperance]",
             "[appearance]\ngapp = 3",
             "[appearance]\ngap = -1",
+            "[appearance]\nborder_width = -1",
+            "[appearance]\ntab_padding = -1",
+            "[appearance]\ntab_height = -1",
+            "[appearance]\nborder_active = [0.0, inf, 0.0, 1.0]",
+            "[appearance]\ntab_text = [0.0, 0.0, 0.0, -0.1]",
             "[appearance]\nbackground = [0.0, 0.0, 0.0, 2.0]",
             "[appearance]\nbackground = [nan, 0.0, 0.0, 1.0]",
             "[keybindings]\nunknown = 'Alt+X'",

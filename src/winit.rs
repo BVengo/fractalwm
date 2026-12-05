@@ -3,19 +3,19 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
-        renderer::{
-            damage::OutputDamageTracker, element::surface::WaylandSurfaceRenderElement,
-            gles::GlesRenderer,
-        },
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
-    desktop::{Space, Window},
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::calloop::EventLoop,
     utils::Transform,
 };
 
-use crate::{CalloopData, Compositor, state::InsertMode};
+use crate::{
+    CalloopData, Compositor,
+    decorations::{DecorationElement, DecorationRenderer},
+    state::InsertMode,
+};
 use fractal_core::SplitDirection;
 
 pub fn init_winit(
@@ -55,6 +55,7 @@ pub fn init_winit(
     state.space.map_output(&output, (0, 0));
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
+    let mut decorations = DecorationRenderer::default();
 
     event_loop
         .handle()
@@ -88,9 +89,9 @@ pub fn init_winit(
                     if let Err(error) = render_frame(
                         &mut backend,
                         &output,
-                        &state.space,
+                        state,
                         &mut damage_tracker,
-                        state.config.appearance.background,
+                        &mut decorations,
                     ) {
                         tracing::error!(%error, "Failed to render frame");
 
@@ -135,19 +136,15 @@ fn window_title(mode: InsertMode) -> &'static str {
 fn render_frame(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
     output: &Output,
-    space: &Space<Window>,
+    state: &Compositor,
     damage_tracker: &mut OutputDamageTracker,
-    background: [f32; 4],
+    decorations: &mut DecorationRenderer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let damage = {
         let (renderer, mut framebuffer) = backend.bind()?;
 
-        let result = smithay::desktop::space::render_output::<
-            _,
-            WaylandSurfaceRenderElement<GlesRenderer>,
-            _,
-            _,
-        >(
+        let elements = decorations.elements(state, renderer)?;
+        let result = smithay::desktop::space::render_output::<_, DecorationElement, _, _>(
             output,
             renderer,
             &mut framebuffer,
@@ -156,10 +153,10 @@ fn render_frame(
             // querying buffer age before this call can fail with EGL_BAD_SURFACE.
             // Use age zero to repaint the full output whenever the scene changes.
             0,
-            [space],
-            &[],
+            [&state.space],
+            &elements,
             damage_tracker,
-            background,
+            state.config.appearance.background,
         )?;
 
         result.damage.cloned()

@@ -1,4 +1,5 @@
 mod config;
+mod decorations;
 mod handlers;
 mod input;
 mod interaction;
