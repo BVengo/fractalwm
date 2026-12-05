@@ -31,6 +31,11 @@ cargo run --locked
 | Ctrl+Alt+T | Place the next window in a tab beside the focused window |
 | Ctrl+Alt+Page Down / Page Up | Switch to the next / previous tab |
 | Ctrl+Alt+R | Reload configuration |
+| Ctrl+Alt+Shift+Arrow keys | Grow the focused tile toward a split boundary |
+| Ctrl+Alt+F | Toggle fullscreen for the focused window |
+| Ctrl+Alt+left drag | Move a window to another tile |
+| Left click / drag a tab | Select / move that tab and its contents |
+| Escape during a drag | Cancel the move |
 
 
 Focus navigation follows the tile geometry, preferring windows aligned with the
@@ -40,8 +45,16 @@ shortcut selects the first visible tile.
 Tab insertion stays selected until another insertion mode is chosen with H or V.
 Launch another window with Ctrl+Alt+Enter after selecting a mode. Tabs can contain
 split layouts, and tab switching wraps within the nearest enclosing tab group.
-Inactive tabs are hidden and do not receive keyboard or pointer input. This first
-implementation uses keyboard controls; graphical tab bars are still to come.
+Inactive tabs are hidden and do not receive keyboard or pointer input. Click a
+visible tab bar to select a tab. Drag a tab to move its entire contents, including
+nested splits. Ctrl+Alt+drag inside a window moves just that window. Drop near a
+tile's edge to split it, or in its center/on a tab to combine into tabs. A drop
+preview shows the destination; release outside a tile cancels the move.
+
+Split resizing changes the nearest boundary in the chosen direction by five
+percentage points, with limits to keep both sides usable. Fullscreen fills the
+output and preserves the layout underneath; toggling it off restores that layout.
+Focusing another window also leaves fullscreen.
 
 ### Configuration
 
@@ -53,6 +66,12 @@ A missing default file uses built-in defaults. For development, use the checked-
 ```sh
 cargo run --locked -- --config ./config.example.toml
 ```
+
+Appearance settings include independent margins and gaps, border thickness,
+passive/hovered/active border colors, and tab height, padding, and colors. Colors
+use RGBA components from 0 to 1. See [config.example.toml](config.example.toml)
+for every option. Ctrl+Alt+R applies appearance and shortcut changes together;
+a rejected reload keeps the previous settings.
 
 ### Build requirements
 

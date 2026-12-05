@@ -33,3 +33,10 @@ tab_new = "Ctrl+Alt+T"
 tab_next = "Ctrl+Alt+Page_Down"
 tab_previous = "Ctrl+Alt+Page_Up"
 reload_config = "Ctrl+Alt+R"
+
+# Grow toward the nearest split boundary in five percentage point steps.
+resize_left = "Ctrl+Alt+Shift+Left"
+resize_right = "Ctrl+Alt+Shift+Right"
+resize_up = "Ctrl+Alt+Shift+Up"
+resize_down = "Ctrl+Alt+Shift+Down"
+fullscreen = "Ctrl+Alt+F"

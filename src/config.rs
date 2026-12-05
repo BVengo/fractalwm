@@ -21,6 +21,10 @@ pub enum Action {
     TabNext,
     TabPrevious,
     ReloadConfig,
+    ResizeLeft,
+    ResizeRight,
+    ResizeUp,
+    ResizeDown,
 }
 
 const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
@@ -35,6 +39,10 @@ const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
     ("tab_next", Action::TabNext, "Ctrl+Alt+Page_Down"),
     ("tab_previous", Action::TabPrevious, "Ctrl+Alt+Page_Up"),
     ("reload_config", Action::ReloadConfig, "Ctrl+Alt+R"),
+    ("resize_left", Action::ResizeLeft, "Ctrl+Alt+Shift+Left"),
+    ("resize_right", Action::ResizeRight, "Ctrl+Alt+Shift+Right"),
+    ("resize_up", Action::ResizeUp, "Ctrl+Alt+Shift+Up"),
+    ("resize_down", Action::ResizeDown, "Ctrl+Alt+Shift+Down"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

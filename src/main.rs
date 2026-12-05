@@ -1,6 +1,7 @@
 mod config;
 mod handlers;
 mod input;
+mod interaction;
 mod launcher;
 mod state;
 mod winit;

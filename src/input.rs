@@ -5,7 +5,7 @@ use smithay::{
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::FilterResult,
+        keyboard::{FilterResult, Keysym},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
@@ -51,6 +51,12 @@ impl Compositor {
                             return FilterResult::Forward;
                         }
 
+                        if state.pointer_drag.is_some() && key.modified_sym() == Keysym::Escape {
+                            state.cancel_layout_drag();
+                            state.intercepted_keys.push(keycode);
+                            return FilterResult::Intercept(None);
+                        }
+
                         let Some(shortcut) = state
                             .config
                             .keybindings
@@ -59,6 +65,7 @@ impl Compositor {
                             return FilterResult::Forward;
                         };
 
+                        state.cancel_layout_drag();
                         state.intercepted_keys.push(keycode);
 
                         FilterResult::Intercept(Some(shortcut))
@@ -85,6 +92,10 @@ impl Compositor {
                     Some(Action::TabNext) => self.cycle_tab(false, serial),
                     Some(Action::TabPrevious) => self.cycle_tab(true, serial),
                     Some(Action::ReloadConfig) => self.reload_config(serial),
+                    Some(Action::ResizeLeft) => self.resize_focused(FocusDirection::Left),
+                    Some(Action::ResizeRight) => self.resize_focused(FocusDirection::Right),
+                    Some(Action::ResizeUp) => self.resize_focused(FocusDirection::Up),
+                    Some(Action::ResizeDown) => self.resize_focused(FocusDirection::Down),
                     None => {}
                 }
             }
@@ -100,7 +111,8 @@ impl Compositor {
 
                 let pointer = self.seat.get_pointer().unwrap();
 
-                let under = self.surface_under(pos);
+                self.update_layout_drag(pos);
+                let under = if self.pointer_drag.is_some() { None } else { self.surface_under(pos) };
 
                 pointer.motion(
                     self,
@@ -118,6 +130,30 @@ impl Compositor {
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
                 let button_state = event.state();
+
+                if let Some(index) = self.intercepted_buttons.iter().position(|candidate| *candidate == button) {
+                    if button_state == ButtonState::Released {
+                        self.intercepted_buttons.remove(index);
+                        if button == 0x110 {
+                            self.finish_layout_drag(pointer.current_location(), serial);
+                        }
+                    }
+                    return;
+                }
+                if button_state == ButtonState::Pressed && self.pointer_drag.is_some() {
+                    self.intercepted_buttons.push(button);
+                    return;
+                }
+                if button == 0x110 && button_state == ButtonState::Pressed
+                    && self.begin_layout_drag(pointer.current_location(), serial)
+                {
+                    self.intercepted_buttons.push(button);
+                    pointer.motion(self, None, &MotionEvent {
+                        location: pointer.current_location(), serial, time: event.time_msec(),
+                    });
+                    pointer.frame(self);
+                    return;
+                }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     let window = self
@@ -140,6 +176,7 @@ impl Compositor {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                if self.pointer_drag.is_some() { return; }
                 const PIXELS_PER_SCROLL_STEP: f64 = 15.0;
                 const V120_UNITS_PER_STEP: f64 = 120.0;
 
