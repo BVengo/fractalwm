@@ -101,6 +101,19 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
     directory.mkdir(mode=0o700)
     local_config = directory / "config.toml"
     local_config.write_text(config.read_text())
+    input_modifier = tomllib.loads(config.read_text()).get("input", {}).get("modifier", "Ctrl+Alt")
+    gesture_keys = ("super",) if input_modifier in ("Meta", "Super", "Logo") else ("ctrl", "alt")
+
+    def write_config(text):
+        if gesture_keys == ("super",):
+            text = text.replace("Ctrl+Alt+", "Meta+")
+        if "input" not in tomllib.loads(text):
+            text += f'\n[input]\nmodifier = "{input_modifier}"\n'
+        local_config.write_text(text)
+
+    def hold_modifiers(pressed):
+        command = "keydown" if pressed else "keyup"
+        run("xdotool", *[part for modifier in gesture_keys for part in (command, modifier)])
     wrapper = directory / "client.sh"
     wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} --client\n")
     wrapper.chmod(0o700)
@@ -150,6 +163,8 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
                     run("import", "-window", window, str(screenshots / f"{directory.name}-{name}.png"))
 
             def key(shortcut):
+                if gesture_keys == ("super",):
+                    shortcut = shortcut.replace("ctrl+alt+", "super+")
                 run("xdotool", "key", "--clearmodifiers", "--window", window, shortcut)
                 time.sleep(0.25)
 
@@ -160,14 +175,15 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             def drag(start, destination, *, modifiers=False, snapshot=None):
                 mouse(*start)
                 if modifiers:
-                    run("xdotool", "keydown", "ctrl", "keydown", "alt")
-                run("xdotool", "mousedown", "1")
+                    hold_modifiers(True)
+                button = "1"
+                run("xdotool", "mousedown", button)
                 mouse(*destination)
                 if snapshot:
                     capture(snapshot)
-                run("xdotool", "mouseup", "1")
+                run("xdotool", "mouseup", button)
                 if modifiers:
-                    run("xdotool", "keyup", "alt", "keyup", "ctrl")
+                    hold_modifiers(False)
 
             wait_until(lambda: enters(0), "initial client focus")
             display_width, display_height = map(int, run("xdotool", "getdisplaygeometry").split())
@@ -188,6 +204,73 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             half_width = (width - 2 * margin - gap) // 2 - 2 * border
             wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
                        "new window uses configured horizontal placement")
+            # Camera framing changes client geometry without editing the tree.
+            full_tile = (width - 2 * margin - 2 * border, client_size(1)[1])
+            key("ctrl+alt+Home")
+            wait_until(lambda: client_size(1) == full_tile, "frame focused panel")
+            capture("framed-panel")
+            key("ctrl+alt+minus")
+            wait_until(lambda: client_size(1) and client_size(1)[0] == half_width,
+                       "zoom out restores parent split")
+            key("ctrl+alt+bracketleft")
+            wait_until(lambda: client_size(1) == full_tile, "view back restores framing")
+            key("ctrl+alt+bracketright")
+            wait_until(lambda: client_size(1) and client_size(1)[0] == half_width,
+                       "view forward restores parent")
+
+            def select_region(start, end, *, cancel=False):
+                mouse(*start)
+                hold_modifiers(True)
+                run("xdotool", "mousedown", "3")
+                mouse(*end)
+                capture("region-cancel" if cancel else "region-preview")
+                if cancel:
+                    key("Escape")
+                run("xdotool", "mouseup", "3")
+                hold_modifiers(False)
+
+            select_region((margin + 5, margin + 5), (width // 2 - gap, height - margin - 5))
+            wait_until(lambda: client_size(0) == full_tile, "rectangle frames selected panel")
+            capture("region-framed")
+            key("ctrl+alt+space")
+            wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
+                       "show everything restores region layout")
+            select_region((margin + 5, margin + 5), (width // 2 - gap, height - margin - 5), cancel=True)
+            if client_size(0)[0] != half_width:
+                raise RuntimeError("Cancelled region selection changed the view")
+            # Modified wheel zooms toward the pointer, ordinary input resumes afterward.
+            mouse(width // 4, height // 2)
+            hold_modifiers(True)
+            run("xdotool", "click", "4")
+            hold_modifiers(False)
+            wait_until(lambda: client_size(0) == full_tile, "modified wheel zoom toward pointer")
+            key("ctrl+alt+space")
+            wait_until(lambda: client_size(0) and client_size(0)[0] == half_width, "wheel zoom reset")
+            mouse(width // 4, height // 2)
+            run("xdotool", "click", "1")
+            key("ctrl+alt+l")
+            before = enters(1)
+            mouse(width // 4, height // 2)
+            run("xdotool", "click", "1")
+            wait_until(lambda: enters(1) > before, "keyboard move puts other panel on left")
+            # Moving the newly focused left panel right restores the original ordering.
+            key("ctrl+alt+l")
+            before = enters(0)
+            mouse(width // 4, height // 2)
+            run("xdotool", "click", "1")
+            wait_until(lambda: enters(0) > before, "keyboard movement preserves panels and ordering")
+            # Output-edge docking works even in the margin outside tile bounds.
+            drag((width - 100, height // 2), (3, height // 2),
+                 modifiers=True, snapshot="view-left-dock")
+            before = enters(0)
+            mouse(width - 100, height // 2)
+            run("xdotool", "click", "1")
+            wait_until(lambda: enters(0) > before, "output edge docks beside entire view")
+            drag((width // 4, height // 2), (width - 3, height // 2), modifiers=True)
+            before = enters(0)
+            mouse(width // 4, height // 2)
+            run("xdotool", "click", "1")
+            wait_until(lambda: enters(0) > before, "opposite edge restores panel order")
             # Tabbing is created by docking the right window in the left tile's center.
             drag((width - 100, height // 2), (width // 4, height // 2),
                  modifiers=True, snapshot="combine-preview")
@@ -225,6 +308,23 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             grown_size = wait_until(lambda: client_size(1) if client_size(1)
                                     and client_size(1)[0] > original_size[0] else None,
                                     "split proportion increased")
+            # The selected split group fills the output without its outer tab strip.
+            # Stepping out again restores the complete tab hierarchy and proportions.
+            key("ctrl+alt+Home")
+            wait_until(lambda: client_size(1) and client_size(1)[0] == full_tile[0],
+                       "frame leaf inside nested tab split")
+            key("ctrl+alt+minus")
+            group_size = (grown_size[0], grown_size[1] + appearance.get("tab_height", 28))
+            wait_until(lambda: client_size(1) == group_size, "zoom out frames enclosing split group")
+            key("ctrl+alt+minus")
+            wait_until(lambda: client_size(1) == grown_size, "zoom out restores outer tab group")
+            select_region((margin + 2, margin + appearance.get("tab_height", 28) + 2),
+                          (width - margin - 2, height - margin - 2))
+            wait_until(lambda: client_size(1) == group_size and client_size(2)
+                       and client_size(2)[1] == group_size[1], "rectangle frames multiple panels together")
+            capture("region-framed-group")
+            key("ctrl+alt+space")
+            wait_until(lambda: client_size(1) == grown_size, "show everything restores selected group")
             capture("split")
             key("ctrl+alt+f")
             wait_until(lambda: client_size(1) == (width, height), "fullscreen fills output")
@@ -262,10 +362,12 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             # Move the right window into a tab with the left window.
             before = enters(2)
             mouse(width - 100, height // 2)
-            run("xdotool", "keydown", "ctrl", "keydown", "alt", "mousedown", "1")
+            hold_modifiers(True)
+            run("xdotool", "mousedown", "1")
             mouse(width // 4, height // 2)
             capture("drop-preview")
-            run("xdotool", "mouseup", "1", "keyup", "alt", "keyup", "ctrl")
+            run("xdotool", "mouseup", "1")
+            hold_modifiers(False)
             wait_until(lambda: enters(2) > before, "window drag focuses moved window")
             before = enters(1)
             key("ctrl+alt+Page_Up")
@@ -299,28 +401,28 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             click_tab(margin + 30, 0)
             capture("tabs")
             # A successful reload changes both appearance and the launch shortcut.
-            local_config.write_text('[keybindings]\nlaunch = "Super+F12"\n[appearance]\nmargin = 28\ngap = 8\nborder_width = 6\ntab_height = 36\nborder_active = [0.9, 0.5, 0.3, 1.0]\ntab_active = [0.4, 0.2, 0.1, 1.0]\nbackground = [0.2, 0.1, 0.1, 1.0]\n')
+            write_config('[keybindings]\nlaunch = "Ctrl+Alt+Y"\n[appearance]\nmargin = 28\ngap = 8\nborder_width = 6\ntab_height = 36\nborder_active = [0.9, 0.5, 0.3, 1.0]\ntab_active = [0.4, 0.2, 0.1, 1.0]\nbackground = [0.2, 0.1, 0.1, 1.0]\n')
             key("ctrl+alt+r")
             wait_until(lambda: "Configuration reloaded" in compositor_log.read_text(), "valid configuration reload")
-            key("super+F12")
+            key("ctrl+alt+y")
             wait_until(lambda: enters(3), "launch with reloaded shortcut")
             capture("reloaded-appearance")
             valid_config = local_config.read_text()
-            local_config.write_text('[appearance]\ngap = -1\n')
+            write_config('[appearance]\ngap = -1\n')
             key("ctrl+alt+r")
             wait_until(lambda: "Configuration reload rejected" in compositor_log.read_text(), "invalid reload rejection")
-            key("super+F12")
+            key("ctrl+alt+y")
             wait_until(lambda: enters(4), "invalid reload preserves active shortcut")
             # Changing placement only affects subsequently created windows.
             prior = wait_until(lambda: client_size(4), "fourth client size")
             reloads = compositor_log.read_text().count("Configuration reloaded")
-            local_config.write_text(valid_config + '[layout]\nnew_window = "vertical"\n')
+            write_config(valid_config + '[layout]\nnew_window = "vertical"\n')
             key("ctrl+alt+r")
             wait_until(lambda: compositor_log.read_text().count("Configuration reloaded") > reloads,
                        "placement configuration reload")
             if client_size(4) != prior:
                 raise RuntimeError("Changing new-window placement rearranged existing tiles")
-            key("super+F12")
+            key("ctrl+alt+y")
             wait_until(lambda: enters(5), "vertical placement launch focus")
             wait_until(lambda: client_size(4) and client_size(4)[0] == prior[0]
                        and client_size(4)[1] < prior[1] and client_size(5)
@@ -329,7 +431,7 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             # A hidden tab header still leaves the active window draggable out.
             prior_fifth = wait_until(lambda: client_size(5), "fifth client size")
             reloads = compositor_log.read_text().count("Configuration reloaded")
-            local_config.write_text(local_config.read_text().replace("tab_height = 36", "tab_height = 0"))
+            write_config(local_config.read_text().replace("tab_height = 36", "tab_height = 0"))
             key("ctrl+alt+r")
             wait_until(lambda: compositor_log.read_text().count("Configuration reloaded") > reloads,
                        "hidden tab header reload")
@@ -358,7 +460,7 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
                 except ProcessLookupError:
                     continue
                 raise RuntimeError(f"Client {pid} survived compositor shutdown")
-            return {"launch_binding": launch_key, "clients": len(client_logs()),
+            return {"input_modifier": input_modifier, "launch_binding": launch_key, "clients": len(client_logs()),
                     "focus_enters": [enters(index) for index in range(len(client_logs()))], "clean_exit": returncode}
         except Exception:
             if screenshots:
@@ -388,7 +490,7 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fractalwm")
-    parser.add_argument("--config", type=Path, default=ROOT / "config.example.toml",
+    parser.add_argument("--config", type=Path, default=ROOT / "config.nested.toml",
                         help="default-bindings config to exercise before the remapped configuration")
     parser.add_argument("--screenshots", type=Path, help="save review screenshots (requires ImageMagick import)")
     parser.add_argument("--client", action="store_true", help=argparse.SUPPRESS)
@@ -414,9 +516,14 @@ def main():
         remapped = directory / "remapped.toml"
         remapped.write_text('[keybindings]\nlaunch = "Super+Return"\n[appearance]\nmargin = 24\ngap = 12\n')
         results.append(smoke(arguments.binary.resolve(), remapped, "super+Return", directory / "remapped", arguments.screenshots))
+        results.append(smoke(arguments.binary.resolve(), ROOT / "config.example.toml",
+                             "ctrl+alt+Return", directory / "meta", arguments.screenshots))
         print(json.dumps({"result": "passed", "scenarios": results, "checks": [
             "horizontal and vertical configured new-window placement", "drag-created tabs and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
             "split proportion resizing", "fullscreen and layout restoration",
+            "hierarchical zoom, focused framing, and view history", "rectangle framing and cancellation",
+            "pointer-directed wheel zoom", "keyboard panel movement", "whole-view output-edge docking",
+            "multi-panel rectangle framing and nested group zoom",
             "clickable tabs", "tear-out with hidden tab headers", "center docking into tabs and edge tear-out into tiles", "plain border and native titlebar dragging", "bidirectional tab reordering and drag cancellation",
             "resize and tab restoration", "remapped launch binding", "valid and invalid configuration reload",
             "clean compositor and client shutdown"]}, indent=2))

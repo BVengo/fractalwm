@@ -1,5 +1,5 @@
 //! Compositor-owned gestures and validated client titlebar move requests.
-use fractal_core::{DropPlacement, Layout, Rect};
+use fractal_core::{DropPlacement, FocusDirection, Layout, Rect};
 use smithay::{
     backend::input::ButtonState,
     desktop::Window,
@@ -13,6 +13,7 @@ use crate::Compositor;
 
 pub(crate) struct PointerDrag {
     source: Window,
+    button: u32,
     tab_path: Option<Vec<usize>>,
     origin: Point<f64, Logical>,
     moved: bool,
@@ -32,12 +33,35 @@ pub(crate) struct DropPreview {
 
 enum DropAction<T> {
     Tile(T, DropPlacement),
+    Dock(Vec<T>, DropPlacement),
     TabGroup(Vec<usize>),
     Detach(DropPlacement),
     Reorder { target: Vec<usize>, before: bool },
 }
 
 impl Compositor {
+    /// Move the focused panel beside its geometric neighbour without changing
+    /// keyboard focus. The edge of the visible layout stops keyboard movement.
+    pub(crate) fn move_focused(&mut self, direction: FocusDirection, serial: Serial) {
+        self.cancel_layout_drag();
+        if self.fullscreen_window.is_some() {
+            self.set_fullscreen(None);
+        }
+        let Some(source) = self.focused_window() else {
+            return;
+        };
+        let rectangles: Vec<_> = self
+            .decoration_scene()
+            .windows
+            .into_iter()
+            .map(|tile| (tile.window, tile.outer))
+            .collect();
+        if move_toward(&mut self.layout, &source, direction, &rectangles) {
+            self.arrange();
+            self.focus_window(Some(&source), serial);
+        }
+    }
+
     pub(crate) fn resize_focused(&mut self, direction: fractal_core::FocusDirection) {
         if self.fullscreen_window.is_some() {
             self.set_fullscreen(None);
@@ -53,16 +77,22 @@ impl Compositor {
         &mut self,
         position: Point<f64, Logical>,
         serial: Serial,
+        button: u32,
     ) -> bool {
         let pointer = self.seat.get_pointer().unwrap();
         if pointer.is_grabbed() {
             return false;
         }
-        let tab = self.tab_under(position);
+        let tab = (button == 0x110)
+            .then(|| self.tab_under(position))
+            .flatten();
         let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
         let (source, tab_path) = if let Some(tab) = tab {
             let path = tab.path;
-            let Some(window) = self.layout.select_tab_at(&path) else {
+            // A framed view may omit the original subtree's first leaf. Use
+            // the representative actually rendered on this tab to keep focus
+            // on a mapped client, retaining its path for whole-subtree moves.
+            let Some(window) = self.layout.select_tab(&tab.representative) else {
                 return false;
             };
             self.arrange();
@@ -79,8 +109,8 @@ impl Compositor {
             };
             let border = !crate::decorations::contains(tile.content, position);
             let content_shortcut =
-                modifiers.ctrl && modifiers.alt && !modifiers.logo && !modifiers.shift;
-            if !border && !content_shortcut {
+                button == 0x110 && self.config.input.modifier.matches(&modifiers);
+            if !(border && button == 0x110) && !content_shortcut {
                 return false;
             }
             if border {
@@ -93,6 +123,7 @@ impl Compositor {
         };
         self.pointer_drag = Some(PointerDrag {
             source,
+            button,
             tab_path,
             origin: position,
             moved: false,
@@ -149,6 +180,7 @@ impl Compositor {
         };
         self.pointer_drag = Some(PointerDrag {
             source: window,
+            button: 0x110,
             tab_path: None,
             origin: start.location,
             moved: false,
@@ -199,6 +231,10 @@ impl Compositor {
         }
     }
 
+    pub(crate) fn layout_drag_button(&self) -> Option<u32> {
+        self.pointer_drag.as_ref().map(|drag| drag.button)
+    }
+
     pub(crate) fn cancel_layout_drag(&mut self) {
         // Retain the gesture until button release, swallowing the matching release.
         if let Some(drag) = &mut self.pointer_drag {
@@ -220,7 +256,37 @@ impl Compositor {
             .groups
             .iter()
             .find(|bar| crate::decorations::contains(bar.rect, position));
-        let (action, preview) = if let Some(tab) = tab {
+        let edge = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|output| self.space.output_geometry(output))
+            .map(|geometry| Rect {
+                x: geometry.loc.x,
+                y: geometry.loc.y,
+                width: geometry.size.w,
+                height: geometry.size.h,
+            })
+            .and_then(|bounds| output_edge_at(bounds, position).map(|side| (bounds, side)));
+        let (action, preview) = if let Some((bounds, placement)) = edge {
+            (
+                DropAction::Dock(self.view_selection().to_vec(), placement),
+                DropPreview {
+                    rect: preview_rect(bounds, placement),
+                    target_rect: bounds,
+                    placement,
+                    label: match placement {
+                        DropPlacement::Left => "Dock at view left",
+                        DropPlacement::Right => "Dock at view right",
+                        DropPlacement::Above => "Dock at view top",
+                        DropPlacement::Below => "Dock at view bottom",
+                        DropPlacement::Tab => unreachable!(),
+                    },
+                    tab_bar: false,
+                    reorder: false,
+                },
+            )
+        } else if let Some(tab) = tab {
             let parent = tab.path.split_last()?.1;
             if drag
                 .tab_path
@@ -363,6 +429,30 @@ impl Compositor {
     }
 }
 
+fn move_toward<T: Clone + PartialEq>(
+    layout: &mut Layout<T>,
+    source: &T,
+    direction: FocusDirection,
+    rectangles: &[(T, Rect)],
+) -> bool {
+    if !rectangles
+        .iter()
+        .any(|(window, rect)| window == source && rect.width > 0 && rect.height > 0)
+    {
+        return false;
+    }
+    let Some(target) = direction.neighbor(Some(source), rectangles) else {
+        return false;
+    };
+    let placement = match direction {
+        FocusDirection::Left => DropPlacement::Left,
+        FocusDirection::Right => DropPlacement::Right,
+        FocusDirection::Up => DropPlacement::Above,
+        FocusDirection::Down => DropPlacement::Below,
+    };
+    layout.move_window(source, &target, placement)
+}
+
 fn apply_drop<T: Clone + PartialEq>(
     layout: &mut Layout<T>,
     source: &T,
@@ -381,6 +471,12 @@ fn apply_drop<T: Clone + PartialEq>(
         (None, DropAction::Tile(target, placement)) => {
             layout.move_window(source, target, *placement)
         }
+        (Some(path), DropAction::Dock(selection, placement)) => {
+            layout.dock_tab_at(path, selection, *placement)
+        }
+        (None, DropAction::Dock(selection, placement)) => {
+            layout.dock_window(source, selection, *placement)
+        }
         (Some(path), DropAction::Detach(placement)) => layout.detach_tab_at(path, *placement),
         (None, DropAction::Detach(placement)) => layout.detach_window(source, *placement),
         (None, DropAction::Reorder { .. }) => false,
@@ -395,6 +491,32 @@ fn placement_label(placement: DropPlacement) -> &'static str {
         DropPlacement::Below => "Tile below",
         DropPlacement::Tab => "Combine as tabs",
     }
+}
+
+/// Reserve a small band at the output edge for docking beside the whole view.
+/// Outside releases still cancel, and tiny outputs keep a usable central zone.
+fn output_edge_at(rect: Rect, point: Point<f64, Logical>) -> Option<DropPlacement> {
+    if !crate::decorations::contains(rect, point) {
+        return None;
+    }
+    let distances = [
+        (point.x - f64::from(rect.x), DropPlacement::Left),
+        (
+            f64::from(rect.x + rect.width) - point.x,
+            DropPlacement::Right,
+        ),
+        (point.y - f64::from(rect.y), DropPlacement::Above),
+        (
+            f64::from(rect.y + rect.height) - point.y,
+            DropPlacement::Below,
+        ),
+    ];
+    let band = 24.0_f64.min(f64::from(rect.width.min(rect.height)) / 4.0);
+    distances
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .filter(|(distance, _)| *distance < band)
+        .map(|(_, placement)| placement)
 }
 
 fn placement_at(rect: Rect, point: Point<f64, Logical>) -> DropPlacement {
@@ -439,6 +561,143 @@ fn preview_rect(mut rect: Rect, placement: DropPlacement) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_moves_follow_visible_geometry_and_stop_at_edges() {
+        use fractal_core::SplitDirection;
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        layout.insert_tab(4, Some(&3));
+        let scene = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        assert!(!move_toward(
+            &mut layout,
+            &1,
+            FocusDirection::Left,
+            &scene.windows
+        ));
+        assert!(!move_toward(
+            &mut layout,
+            &3,
+            FocusDirection::Left,
+            &scene.windows
+        ));
+        assert!(move_toward(
+            &mut layout,
+            &1,
+            FocusDirection::Right,
+            &scene.windows
+        ));
+        let moved = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        let panel = |id| {
+            moved
+                .windows
+                .iter()
+                .find(|(window, _)| *window == id)
+                .unwrap()
+                .1
+        };
+        assert!(panel(1).x > panel(2).x);
+        assert_eq!(layout.windows().len(), 4);
+        assert!(moved.windows.iter().all(|(window, _)| *window != 3));
+    }
+
+    #[test]
+    fn keyboard_moves_in_a_frame_preserve_excluded_panels() {
+        use fractal_core::SplitDirection;
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        let selection = [1, 3];
+        let scene = layout.rectangles_with_tabs_in_view(&selection, 800, 600, 16, 16, 28);
+        assert!(move_toward(
+            &mut layout,
+            &3,
+            FocusDirection::Left,
+            &scene.windows,
+        ));
+        let moved = layout.rectangles_with_tabs_in_view(&selection, 800, 600, 16, 16, 28);
+        let panel = |id| {
+            moved
+                .windows
+                .iter()
+                .find(|(window, _)| *window == id)
+                .unwrap()
+                .1
+        };
+        assert!(panel(3).x < panel(1).x);
+        assert_eq!(moved.windows.len(), 2);
+        assert_eq!(layout.windows().len(), 3);
+        assert!(layout.windows().contains(&2));
+    }
+
+    #[test]
+    fn view_docking_band_handles_corners_margins_and_outside_cancellation() {
+        let rect = Rect {
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 600,
+        };
+        for (point, expected) in [
+            ((100.0, 350.0), Some(DropPlacement::Left)),
+            ((899.0, 350.0), Some(DropPlacement::Right)),
+            ((500.0, 50.0), Some(DropPlacement::Above)),
+            ((500.0, 649.0), Some(DropPlacement::Below)),
+            ((101.0, 50.1), Some(DropPlacement::Above)),
+            ((124.0, 350.0), None),
+            ((500.0, 350.0), None),
+            ((99.0, 350.0), None),
+            ((900.0, 350.0), None),
+        ] {
+            assert_eq!(output_edge_at(rect, point.into()), expected);
+        }
+        let tiny = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        assert_eq!(output_edge_at(tiny, (4.0, 4.0).into()), None);
+        assert_eq!(
+            output_edge_at(tiny, (0.0, 4.0).into()),
+            Some(DropPlacement::Left)
+        );
+    }
+
+    #[test]
+    fn view_edge_drops_move_whole_tabs_and_preserve_every_window() {
+        use fractal_core::SplitDirection;
+        let mut layout = Layout::default();
+        layout.insert_tab(1, None);
+        layout.insert_tab(2, Some(&1));
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        layout.insert(4, Some(&3), SplitDirection::Right);
+        let scene = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        let source = scene.tab_bars[0].tabs[1].path.clone();
+        assert!(apply_drop(
+            &mut layout,
+            &2,
+            Some(&source),
+            &DropAction::Dock(vec![], DropPlacement::Right)
+        ));
+        let result = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        assert_eq!(layout.windows().len(), 4);
+        assert_eq!(result.windows.len(), 4);
+        let panel = |id| {
+            result
+                .windows
+                .iter()
+                .find(|(window, _)| *window == id)
+                .unwrap()
+                .1
+        };
+        assert!(panel(2).x > panel(1).x);
+        assert!(panel(3).x > panel(1).x);
+        assert!(panel(4).x > panel(1).x);
+    }
 
     #[test]
     fn exact_quarter_boundaries_choose_tabs_and_corners_choose_nearest_edge() {

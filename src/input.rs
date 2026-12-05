@@ -48,8 +48,11 @@ impl Compositor {
                             return FilterResult::Forward;
                         }
 
-                        if state.pointer_drag.is_some() && key.modified_sym() == Keysym::Escape {
+                        if (state.pointer_drag.is_some() || state.region_selection.is_some())
+                            && key.modified_sym() == Keysym::Escape
+                        {
                             state.cancel_layout_drag();
+                            state.cancel_region_selection();
                             state.intercepted_keys.push(keycode);
                             return FilterResult::Intercept(None);
                         }
@@ -63,6 +66,7 @@ impl Compositor {
                         };
 
                         state.cancel_layout_drag();
+                        state.cancel_region_selection();
                         state.intercepted_keys.push(keycode);
 
                         FilterResult::Intercept(Some(shortcut))
@@ -87,6 +91,16 @@ impl Compositor {
                     Some(Action::ResizeUp) => self.resize_focused(FocusDirection::Up),
                     Some(Action::ResizeDown) => self.resize_focused(FocusDirection::Down),
                     Some(Action::Fullscreen) => self.toggle_fullscreen(serial),
+                    Some(Action::ZoomIn) => self.zoom_in(serial),
+                    Some(Action::ZoomOut) => self.zoom_out(serial),
+                    Some(Action::ZoomReset) => self.zoom_reset(serial),
+                    Some(Action::FrameFocused) => self.frame_focused(serial),
+                    Some(Action::ViewBack) => self.view_back(serial),
+                    Some(Action::ViewForward) => self.view_forward(serial),
+                    Some(Action::MoveLeft) => self.move_focused(FocusDirection::Left, serial),
+                    Some(Action::MoveRight) => self.move_focused(FocusDirection::Right, serial),
+                    Some(Action::MoveUp) => self.move_focused(FocusDirection::Up, serial),
+                    Some(Action::MoveDown) => self.move_focused(FocusDirection::Down, serial),
                     None => {}
                 }
             }
@@ -103,7 +117,8 @@ impl Compositor {
                 let pointer = self.seat.get_pointer().unwrap();
 
                 self.update_layout_drag(pos);
-                let under = if self.pointer_drag.is_some() {
+                self.update_region_selection(pos);
+                let under = if self.pointer_drag.is_some() || self.region_selection.is_some() {
                     None
                 } else {
                     self.surface_under(pos)
@@ -148,7 +163,7 @@ impl Compositor {
                 {
                     if button_state == ButtonState::Released {
                         self.intercepted_buttons.remove(index);
-                        if button == 0x110 {
+                        if self.layout_drag_button() == Some(button) {
                             self.release_client_drag_button(&ButtonEvent {
                                 button,
                                 state: button_state,
@@ -157,16 +172,38 @@ impl Compositor {
                             });
                             self.finish_layout_drag(pointer.current_location(), serial);
                         }
+                        if button == 0x111 && self.region_selection.is_some() {
+                            self.finish_region_selection(serial);
+                        }
                     }
                     return;
                 }
-                if button_state == ButtonState::Pressed && self.pointer_drag.is_some() {
+                if button_state == ButtonState::Pressed
+                    && (self.pointer_drag.is_some() || self.region_selection.is_some())
+                {
                     self.intercepted_buttons.push(button);
+                    return;
+                }
+                if button == 0x111
+                    && button_state == ButtonState::Pressed
+                    && self.begin_region_selection(pointer.current_location())
+                {
+                    self.intercepted_buttons.push(button);
+                    pointer.motion(
+                        self,
+                        None,
+                        &MotionEvent {
+                            location: pointer.current_location(),
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
+                    pointer.frame(self);
                     return;
                 }
                 if button == 0x110
                     && button_state == ButtonState::Pressed
-                    && self.begin_layout_drag(pointer.current_location(), serial)
+                    && self.begin_layout_drag(pointer.current_location(), serial, button)
                 {
                     self.intercepted_buttons.push(button);
                     pointer.motion(
@@ -203,9 +240,30 @@ impl Compositor {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
-                if self.pointer_drag.is_some() {
+                if self.pointer_drag.is_some() || self.region_selection.is_some() {
                     return;
                 }
+                let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
+                if self.config.input.modifier.matches(&modifiers)
+                    && !self.seat.get_pointer().unwrap().is_grabbed()
+                    && !self.seat.get_keyboard().unwrap().is_grabbed()
+                {
+                    let amount = event
+                        .amount_v120(Axis::Vertical)
+                        .map(|amount| amount / 120.0)
+                        .unwrap_or_else(|| event.amount(Axis::Vertical).unwrap_or(0.0) / 60.0);
+                    let steps = self.zoom_scroll.step(amount, event.time_msec());
+                    let serial = SERIAL_COUNTER.next_serial();
+                    for _ in 0..steps.unsigned_abs() {
+                        if steps < 0 {
+                            self.zoom_in(serial);
+                        } else {
+                            self.zoom_out(serial);
+                        }
+                    }
+                    return;
+                }
+                self.zoom_scroll.reset();
                 const PIXELS_PER_SCROLL_STEP: f64 = 15.0;
                 const V120_UNITS_PER_STEP: f64 = 120.0;
 

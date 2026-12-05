@@ -24,6 +24,7 @@ pub(crate) struct WindowDecoration {
 
 #[derive(Clone)]
 pub(crate) struct TabDecoration {
+    pub representative: Window,
     pub active: bool,
     pub rect: Rect,
     pub path: Vec<usize>,
@@ -73,7 +74,8 @@ impl Compositor {
             };
         }
         let appearance = &self.config.appearance;
-        let scene = self.layout.rectangles_with_tabs(
+        let scene = self.layout.rectangles_with_tabs_in_view(
+            self.navigation.current(),
             geometry.size.w,
             geometry.size.h,
             appearance.margin,
@@ -119,6 +121,7 @@ impl Compositor {
             bars.push(rect);
             tabs.extend(bar.tabs.into_iter().zip(titles).zip(rectangles).map(
                 |((tab, title), rect)| TabDecoration {
+                    representative: tab.representative,
                     active: tab.active,
                     rect,
                     path: tab.path,
@@ -396,6 +399,17 @@ impl DecorationRenderer {
             choices.append(&mut overlay);
             choices.append(&mut solids);
             solids = choices;
+        }
+        if let Some(rect) = state.selection_preview() {
+            let mut color = appearance.border_active;
+            color[3] = 0.2;
+            let mut overlay: Vec<_> = outline(rect, 2)
+                .into_iter()
+                .map(|edge| (edge, appearance.border_active))
+                .collect();
+            overlay.push((rect, color));
+            overlay.append(&mut solids);
+            solids = overlay;
         }
         for (index, (text, rect, color)) in labels.iter().enumerate() {
             let needs_update = self.labels.get(index).is_none_or(|label| {

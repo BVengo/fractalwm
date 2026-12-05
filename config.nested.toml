@@ -1,0 +1,9 @@
+# Nested compositor testing: no Meta/Super shortcuts required.
+# cargo run --locked -- --config ./config.nested.toml
+# All unspecified appearance/layout settings use built-in defaults.
+[input]
+modifier = "Ctrl+Alt"
+
+# Ctrl+Alt+right drag selects a region; Ctrl+Alt+left drag moves a panel.
+# Ctrl+Alt+wheel zooms; Ctrl+Alt+arrows focus; Ctrl+Alt+H/J/K/L move panels.
+# Explicit keybinding overrides, if added, use literal modifier names.

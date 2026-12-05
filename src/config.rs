@@ -23,6 +23,16 @@ pub enum Action {
     ResizeUp,
     ResizeDown,
     Fullscreen,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FrameFocused,
+    ViewBack,
+    ViewForward,
+    MoveLeft,
+    MoveRight,
+    MoveUp,
+    MoveDown,
 }
 
 const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
@@ -39,7 +49,52 @@ const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
     ("resize_up", Action::ResizeUp, "Ctrl+Alt+Shift+Up"),
     ("resize_down", Action::ResizeDown, "Ctrl+Alt+Shift+Down"),
     ("fullscreen", Action::Fullscreen, "Ctrl+Alt+F"),
+    ("zoom_in", Action::ZoomIn, "Ctrl+Alt+equal"),
+    ("zoom_out", Action::ZoomOut, "Ctrl+Alt+minus"),
+    ("zoom_reset", Action::ZoomReset, "Ctrl+Alt+space"),
+    ("frame_focused", Action::FrameFocused, "Ctrl+Alt+Home"),
+    ("view_back", Action::ViewBack, "Ctrl+Alt+bracketleft"),
+    ("view_forward", Action::ViewForward, "Ctrl+Alt+bracketright"),
+    ("move_left", Action::MoveLeft, "Ctrl+Alt+H"),
+    ("move_right", Action::MoveRight, "Ctrl+Alt+L"),
+    ("move_up", Action::MoveUp, "Ctrl+Alt+K"),
+    ("move_down", Action::MoveDown, "Ctrl+Alt+J"),
 ];
+
+/// The current backend runs nested, so missing configuration stays host-friendly.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub enum InputModifier {
+    #[serde(alias = "Super", alias = "Logo")]
+    Meta,
+    #[default]
+    #[serde(rename = "Ctrl+Alt")]
+    CtrlAlt,
+}
+
+impl InputModifier {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Meta => "Meta",
+            Self::CtrlAlt => "Ctrl+Alt",
+        }
+    }
+
+    pub fn matches(self, modifiers: &ModifiersState) -> bool {
+        !modifiers.shift
+            && !modifiers.iso_level3_shift
+            && !modifiers.iso_level5_shift
+            && match self {
+                Self::Meta => modifiers.logo && !modifiers.ctrl && !modifiers.alt,
+                Self::CtrlAlt => modifiers.ctrl && modifiers.alt && !modifiers.logo,
+            }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputSettings {
+    pub modifier: InputModifier,
+}
 
 /// The fixed split used whenever a new application window opens.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -103,7 +158,7 @@ impl Binding {
                 "ctrl" | "control" => &mut binding.ctrl,
                 "alt" => &mut binding.alt,
                 "shift" => &mut binding.shift,
-                "super" | "logo" => &mut binding.logo,
+                "super" | "logo" | "meta" => &mut binding.logo,
                 _ => return Err(format!("unknown modifier {modifier:?}")),
             };
             if *flag {
@@ -145,7 +200,10 @@ fn normalize_key(key: Keysym) -> Keysym {
 pub struct Keybindings(Vec<(Action, Binding)>);
 
 impl Keybindings {
-    fn compile(mut overrides: BTreeMap<String, String>) -> Result<Self, String> {
+    fn compile(
+        mut overrides: BTreeMap<String, String>,
+        modifier: InputModifier,
+    ) -> Result<Self, String> {
         for removed in ["split_right", "split_below", "tab_new"] {
             if overrides.contains_key(removed) {
                 return Err(format!(
@@ -155,7 +213,9 @@ impl Keybindings {
         }
         let mut bindings = Vec::new();
         for &(name, action, default) in DEFAULT_BINDINGS {
-            let shortcut = overrides.remove(name).unwrap_or_else(|| default.to_owned());
+            let shortcut = overrides
+                .remove(name)
+                .unwrap_or_else(|| default.replacen("Ctrl+Alt", modifier.prefix(), 1));
             if shortcut.is_empty() {
                 continue;
             }
@@ -230,6 +290,7 @@ pub struct Config {
     pub appearance: Appearance,
     pub layout: LayoutSettings,
     pub keybindings: Keybindings,
+    pub input: InputSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -244,6 +305,7 @@ struct RawConfig {
     appearance: Appearance,
     layout: LayoutSettings,
     keybindings: BTreeMap<String, String>,
+    input: InputSettings,
 }
 
 impl Default for Config {
@@ -252,7 +314,9 @@ impl Default for Config {
             source: None,
             appearance: Appearance::default(),
             layout: LayoutSettings::default(),
-            keybindings: Keybindings::compile(BTreeMap::new()).expect("valid default bindings"),
+            input: InputSettings::default(),
+            keybindings: Keybindings::compile(BTreeMap::new(), InputModifier::default())
+                .expect("valid default bindings"),
         }
     }
 }
@@ -340,7 +404,8 @@ impl Config {
             source: None,
             appearance: raw.appearance,
             layout: raw.layout,
-            keybindings: Keybindings::compile(raw.keybindings)?,
+            keybindings: Keybindings::compile(raw.keybindings, raw.input.modifier)?,
+            input: raw.input,
         })
     }
 }
@@ -489,7 +554,7 @@ mod tests {
         file.write("[layout]\nnew_window = 'tabs'");
         assert!(updated.reload().is_err());
         assert_eq!(updated.layout.new_window, NewWindowPlacement::Horizontal);
-        for key in [Keysym::H, Keysym::V, Keysym::T] {
+        for key in [Keysym::V, Keysym::T] {
             assert_eq!(updated.keybindings.action(&modifiers(), key), None);
         }
     }
@@ -514,6 +579,81 @@ mod tests {
                 assert!(error.contains("drag windows and tabs"));
             }
         }
+    }
+
+    #[test]
+    fn modifier_profiles_switch_default_keys_and_gestures_but_keep_literal_overrides() {
+        let meta =
+            Config::parse("[input]\nmodifier = 'Meta'\n[keybindings]\nlaunch = 'Ctrl+Alt+Return'")
+                .unwrap();
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert!(meta.input.modifier.matches(&logo));
+        assert!(!meta.input.modifier.matches(&modifiers()));
+        assert_eq!(
+            meta.keybindings.action(&logo, Keysym::Left),
+            Some(Action::FocusLeft)
+        );
+        assert_eq!(
+            meta.keybindings.action(&logo, Keysym::H),
+            Some(Action::MoveLeft)
+        );
+        assert_eq!(meta.keybindings.action(&logo, Keysym::Return), None);
+        assert_eq!(
+            meta.keybindings.action(&modifiers(), Keysym::Return),
+            Some(Action::Launch)
+        );
+        for alias in ["Meta", "Super", "Logo"] {
+            assert_eq!(
+                Binding::parse(&format!("{alias}+Left")).unwrap(),
+                Binding::parse("Super+Left").unwrap()
+            );
+        }
+        for extra in [
+            ModifiersState {
+                shift: true,
+                ..logo
+            },
+            ModifiersState { alt: true, ..logo },
+            ModifiersState {
+                iso_level3_shift: true,
+                ..logo
+            },
+        ] {
+            assert!(!meta.input.modifier.matches(&extra));
+        }
+        let nested = Config::parse(include_str!("../config.nested.toml")).unwrap();
+        assert!(nested.input.modifier.matches(&modifiers()));
+        assert_eq!(
+            nested.keybindings.action(&modifiers(), Keysym::L),
+            Some(Action::MoveRight)
+        );
+        assert!(
+            nested
+                .keybindings
+                .0
+                .iter()
+                .all(|(_, binding)| !binding.logo)
+        );
+    }
+
+    #[test]
+    fn modifier_reload_is_validated_together_with_shortcuts() {
+        let file = TemporaryConfig::new();
+        file.write("[input]\nmodifier = 'Meta'");
+        let config = Config::load(Some(&file.path)).unwrap();
+        file.write("[input]\nmodifier = 'Ctrl+Alt'");
+        let nested = config.reload().unwrap();
+        assert_eq!(nested.input.modifier, InputModifier::CtrlAlt);
+        assert_eq!(
+            nested.keybindings.action(&modifiers(), Keysym::H),
+            Some(Action::MoveLeft)
+        );
+        file.write("[input]\nmodifier = 'Typo'");
+        assert!(nested.reload().is_err());
+        assert_eq!(nested.input.modifier, InputModifier::CtrlAlt);
     }
 
     #[test]

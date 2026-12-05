@@ -40,6 +40,9 @@ pub struct Compositor {
     pub space: Space<Window>,
     pub(crate) layout: Layout<Window>,
     pub(crate) fullscreen_window: Option<Window>,
+    pub(crate) navigation: crate::navigation::ViewNavigation<Window>,
+    pub(crate) region_selection: Option<crate::selection::RegionSelection>,
+    pub(crate) zoom_scroll: crate::selection::ZoomScroll,
     pub(crate) config: Config,
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
     pub(crate) intercepted_keys: Vec<Keycode>,
@@ -108,6 +111,9 @@ impl Compositor {
             space,
             layout,
             fullscreen_window: None,
+            navigation: crate::navigation::ViewNavigation::default(),
+            region_selection: None,
+            zoom_scroll: crate::selection::ZoomScroll::default(),
             config,
             text: std::cell::RefCell::new(crate::text::TextRenderer::new()?),
             intercepted_keys: Vec::new(),
@@ -169,6 +175,7 @@ impl Compositor {
 
     /// Apply the recursive layout without depending on Space's stacking order.
     pub fn arrange(&mut self) {
+        self.navigation.retain(&self.layout.windows());
         let rectangles: Vec<_> = self
             .decoration_scene()
             .windows
@@ -219,7 +226,7 @@ impl Compositor {
         // Layout changes can replace the surface beneath a stationary pointer.
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
-            let under = if self.pointer_drag.is_some() {
+            let under = if self.pointer_drag.is_some() || self.region_selection.is_some() {
                 None
             } else {
                 self.surface_under(location)
@@ -293,6 +300,7 @@ impl Compositor {
 
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
         self.cancel_layout_drag();
+        self.cancel_region_selection();
         let focused_window = self.focused_window();
         let window = Window::new_wayland_window(surface);
 
@@ -301,6 +309,7 @@ impl Compositor {
             focused_window.as_ref(),
             self.config.layout.new_window.direction(),
         );
+        self.navigation.include_new_window(window.clone());
         // New windows become visible and focused in the preserved tiled layout.
         if self.fullscreen_window.is_some() {
             self.set_fullscreen(None);
@@ -320,6 +329,11 @@ impl Compositor {
             return;
         };
         if let Some(window) = self.layout.cycle_tab(&focused, backwards) {
+            let mut selection = self.navigation.current().to_vec();
+            while !selection.is_empty() && !selection.contains(&window) {
+                selection = self.layout.zoom_out_windows(&selection).unwrap_or_default();
+            }
+            self.navigation.reveal(selection);
             if self.fullscreen_window.is_some() {
                 self.set_fullscreen(None);
             } else {
@@ -336,6 +350,7 @@ impl Compositor {
 
     pub(crate) fn remove_window(&mut self, surface: &ToplevelSurface) {
         self.cancel_layout_drag();
+        self.cancel_region_selection();
         let window = self
             .layout
             .windows()
@@ -355,6 +370,7 @@ impl Compositor {
     /// Change only the view; the recursive layout remains intact.
     pub(crate) fn set_fullscreen(&mut self, window: Option<Window>) {
         self.cancel_layout_drag();
+        self.cancel_region_selection();
         if self.fullscreen_window == window {
             return;
         }
@@ -431,7 +447,7 @@ impl Compositor {
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if self.pointer_drag.is_some() {
+        if self.pointer_drag.is_some() || self.region_selection.is_some() {
             return None;
         }
         let scene = self.decoration_scene();

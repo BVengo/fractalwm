@@ -498,6 +498,145 @@ impl<T: Clone + PartialEq> Layout<T> {
         scene
     }
 
+    /// Reflow a view without changing its source tree. An empty or entirely
+    /// stale selection shows the root. Excluded branches collapse visually;
+    /// retained splits keep their proportions and tabs keep full-tree paths.
+    pub fn rectangles_with_tabs_in_view(
+        &self,
+        selection: &[T],
+        width: i32,
+        height: i32,
+        margin: i32,
+        gap: i32,
+        tab_height: i32,
+    ) -> LayoutScene<T> {
+        let Some(root) = &self.root else {
+            return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
+        };
+        if selection.is_empty() {
+            return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
+        }
+        let Some((root, paths)) = root.filtered_view(selection) else {
+            return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
+        };
+        let view = Self { root: Some(root) };
+        let mut scene = view.rectangles_with_tabs(width, height, margin, gap, tab_height);
+        for bar in &mut scene.tab_bars {
+            for tab in &mut bar.tabs {
+                if let Some((_, original)) = paths.iter().find(|(path, _)| *path == tab.path) {
+                    tab.path.clone_from(original);
+                }
+            }
+        }
+        scene
+    }
+
+    /// Step toward a target through the current view's immediate child region.
+    /// Window identities keep views stable when siblings move or close.
+    pub fn zoom_in_windows(&self, selection: &[T], target: &T) -> Option<Vec<T>> {
+        let root = self.root.as_ref()?;
+        let target_path = root.window_path(target)?;
+        let view_path = root.selection_path(selection);
+        if !selection.is_empty() && !selection.contains(target) {
+            return None;
+        }
+        let child_path = target_path.get(..view_path.len() + 1)?;
+        if !child_path.starts_with(&view_path) {
+            return None;
+        }
+        let mut windows = Vec::new();
+        root.at(child_path)?.collect_windows(&mut windows);
+        if !selection.is_empty() {
+            windows.retain(|window| selection.contains(window));
+            let current = self.windows_in_selection(selection);
+            if windows.len() == current.len() {
+                return None;
+            }
+        }
+        (!windows.is_empty()).then_some(windows)
+    }
+
+    /// Reveal the enclosing region. Arbitrary selections first reveal their
+    /// smallest common region; exact regions step to their parent. Root is [].
+    pub fn zoom_out_windows(&self, selection: &[T]) -> Option<Vec<T>> {
+        let root = self.root.as_ref()?;
+        if selection.is_empty() {
+            return None;
+        }
+        let mut path = root.selection_path(selection);
+        let mut windows = Vec::new();
+        root.at(&path)?.collect_windows(&mut windows);
+        let current = self.windows_in_selection(selection);
+        if windows.len() == current.len() {
+            path.pop()?;
+            windows.clear();
+            root.at(&path)?.collect_windows(&mut windows);
+        }
+        Some(if path.is_empty() { Vec::new() } else { windows })
+    }
+
+    fn windows_in_selection(&self, selection: &[T]) -> Vec<T> {
+        self.windows()
+            .into_iter()
+            .filter(|window| selection.contains(window))
+            .collect()
+    }
+
+    /// Dock a window beside the smallest tree region enclosing the view.
+    /// Empty selection means the whole layout; tab placement is rejected.
+    pub fn dock_window(&mut self, source: &T, selection: &[T], placement: DropPlacement) -> bool {
+        let Some(path) = self.root.as_ref().and_then(|root| root.window_path(source)) else {
+            return false;
+        };
+        self.dock_path(&path, selection, placement)
+    }
+
+    /// Dock an entire tab child beside the enclosing view region.
+    pub fn dock_tab_at(
+        &mut self,
+        path: &[usize],
+        selection: &[T],
+        placement: DropPlacement,
+    ) -> bool {
+        let Some((_, parent)) = path.split_last() else {
+            return false;
+        };
+        if !matches!(
+            self.root.as_ref().and_then(|root| root.at(parent)),
+            Some(Node::Tabs { .. })
+        ) {
+            return false;
+        }
+        self.dock_path(path, selection, placement)
+    }
+
+    fn dock_path(&mut self, path: &[usize], selection: &[T], placement: DropPlacement) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if path.is_empty() || root.at(path).is_none() || placement == DropPlacement::Tab {
+            return false;
+        }
+        let source = root.at(path).unwrap();
+        let remaining_selection: Vec<_> = selection
+            .iter()
+            .filter(|window| root.contains(window) && !source.contains(window))
+            .cloned()
+            .collect();
+        if !selection.is_empty() && remaining_selection.is_empty() {
+            return false;
+        }
+        let (remaining, moved) = self.root.take().unwrap().detach(path);
+        let mut root = remaining.expect("non-root detach leaves a sibling");
+        let destination = root.selection_path(&remaining_selection);
+        let selected = moved.first_visible().clone();
+        let target = root.at_mut(&destination).unwrap();
+        *target = Node::split_around(target.clone(), moved, placement);
+        root.select(&selected);
+        self.root = Some(root);
+        true
+    }
+
     /// Remove a leaf and collapse splits or tab groups with only one child.
     pub fn remove(&mut self, window: &T) {
         self.root = self.root.take().and_then(|root| root.remove(window));
@@ -591,7 +730,120 @@ impl<T: Clone + PartialEq> Layout<T> {
     }
 }
 
+type ViewPaths = Vec<(Vec<usize>, Vec<usize>)>;
+
 impl<T: Clone + PartialEq> Node<T> {
+    // Return the common ancestor of surviving selected leaves, or root for a
+    // root/stale view. No stored path can become stale after structural edits.
+    fn selection_path(&self, selection: &[T]) -> Vec<usize> {
+        let mut paths = selection
+            .iter()
+            .filter_map(|window| self.window_path(window));
+        let Some(mut common) = paths.next() else {
+            return Vec::new();
+        };
+        for path in paths {
+            let length = common
+                .iter()
+                .zip(path.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            common.truncate(length);
+        }
+        common
+    }
+
+    // Each pair maps a node path in the pruned view to its source-tree path.
+    fn filtered_view(&self, selection: &[T]) -> Option<(Self, ViewPaths)> {
+        fn extend(paths: &mut ViewPaths, child: ViewPaths, view: Option<usize>, original: usize) {
+            paths.extend(child.into_iter().map(|(mut a, mut b)| {
+                if let Some(index) = view {
+                    a.insert(0, index);
+                }
+                b.insert(0, original);
+                (a, b)
+            }));
+        }
+        match self {
+            Self::Window(window) => selection
+                .contains(window)
+                .then(|| (self.clone(), vec![(Vec::new(), Vec::new())])),
+            Self::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            } => {
+                match (
+                    first.filtered_view(selection),
+                    second.filtered_view(selection),
+                ) {
+                    (Some((first, first_paths)), Some((second, second_paths))) => {
+                        let mut paths = vec![(Vec::new(), Vec::new())];
+                        extend(&mut paths, first_paths, Some(0), 0);
+                        extend(&mut paths, second_paths, Some(1), 1);
+                        Some((
+                            Self::Split {
+                                direction: *direction,
+                                ratio: *ratio,
+                                first: Box::new(first),
+                                second: Box::new(second),
+                            },
+                            paths,
+                        ))
+                    }
+                    (Some((node, child_paths)), None) => {
+                        let mut paths = Vec::new();
+                        extend(&mut paths, child_paths, None, 0);
+                        Some((node, paths))
+                    }
+                    (None, Some((node, child_paths))) => {
+                        let mut paths = Vec::new();
+                        extend(&mut paths, child_paths, None, 1);
+                        Some((node, paths))
+                    }
+                    (None, None) => None,
+                }
+            }
+            Self::Tabs { children, active } => {
+                let mut retained: Vec<_> = children
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, child)| {
+                        child.filtered_view(selection).map(|view| (index, view))
+                    })
+                    .collect();
+                if retained.len() == 1 {
+                    let (original, (node, child_paths)) = retained.pop().unwrap();
+                    let mut paths = Vec::new();
+                    extend(&mut paths, child_paths, None, original);
+                    return Some((node, paths));
+                }
+                if retained.is_empty() {
+                    return None;
+                }
+                let active = retained
+                    .iter()
+                    .position(|(index, _)| index == active)
+                    .unwrap_or(0);
+                let mut paths = vec![(Vec::new(), Vec::new())];
+                let children = retained
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (original, (node, child_paths)))| {
+                        // A displayed tab identifies its original complete child,
+                        // even if pruning collapses splits inside that child.
+                        // Keep this entry before the child's descendant mapping.
+                        paths.push((vec![index], vec![original]));
+                        extend(&mut paths, child_paths, Some(index), original);
+                        node
+                    })
+                    .collect();
+                Some((Self::Tabs { children, active }, paths))
+            }
+        }
+    }
+
     fn at(&self, path: &[usize]) -> Option<&Self> {
         let Some((&index, rest)) = path.split_first() else {
             return Some(self);
@@ -1192,6 +1444,182 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_panels_reflow_without_mutating_layout_or_split_ratios() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        layout.insert(4, Some(&3), SplitDirection::Right);
+        layout.resize(&2, FocusDirection::Down, 15);
+        let before = layout.rectangles_with_tabs(1000, 800, 10, 12, 24);
+        let view = layout.rectangles_with_tabs_in_view(&[2, 3], 1000, 800, 10, 12, 24);
+        assert_eq!(
+            view.windows.iter().map(|(w, _)| *w).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(view.windows[0].1.width, 980);
+        assert_eq!(view.windows[1].1.width, 980);
+        assert!(view.windows[0].1.height > view.windows[1].1.height);
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 10, 12, 24), before);
+        assert_eq!(layout.windows(), vec![1, 2, 3, 4]);
+        let stale = layout.rectangles_with_tabs_in_view(&[99], 1000, 800, 10, 12, 24);
+        assert_eq!(stale, before);
+        let tiny = layout.rectangles_with_tabs_in_view(&[2, 3], 1, 1, 10, 12, 24);
+        for (_, rect) in tiny.windows {
+            assert!(rect.x >= 0 && rect.y >= 0 && rect.width >= 0 && rect.height >= 0);
+            assert!(rect.x + rect.width <= 1 && rect.y + rect.height <= 1);
+        }
+    }
+
+    #[test]
+    fn zoom_steps_follow_regions_and_survive_tree_edits() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        let group = layout.zoom_in_windows(&[], &3).unwrap();
+        assert_eq!(group, vec![2, 3]);
+        assert_eq!(layout.zoom_in_windows(&group, &3), Some(vec![3]));
+        assert_eq!(layout.zoom_out_windows(&[3]), Some(group.clone()));
+        assert_eq!(layout.zoom_out_windows(&group), Some(vec![]));
+        assert_eq!(layout.zoom_out_windows(&[]), None);
+        assert_eq!(layout.zoom_in_windows(&[3], &3), None);
+        assert_eq!(layout.zoom_in_windows(&group, &1), None);
+        assert_eq!(layout.zoom_out_windows(&[1, 3]), Some(vec![]));
+        layout.remove(&1);
+        assert_eq!(layout.zoom_in_windows(&group, &3), Some(vec![3]));
+        let scene = layout.rectangles_with_tabs_in_view(&group, 100, 100, 0, 0, 0);
+        assert_eq!(scene.windows.len(), 2);
+        layout.remove(&2);
+        assert_eq!(
+            layout
+                .rectangles_with_tabs_in_view(&group, 100, 100, 0, 0, 0)
+                .windows,
+            vec![(
+                3,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn pruned_views_preserve_exact_nested_tab_paths() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert_tab(3, Some(&2));
+        layout.insert(4, Some(&3), SplitDirection::Below);
+        layout.insert_tab(5, Some(&4));
+        let full = layout.rectangles_with_tabs(600, 400, 0, 8, 24);
+        let expected: Vec<_> = full
+            .tab_bars
+            .iter()
+            .flat_map(|bar| &bar.tabs)
+            .map(|tab| tab.path.clone())
+            .collect();
+        let scene = layout.rectangles_with_tabs_in_view(&[2, 3, 4, 5], 600, 400, 0, 8, 24);
+        let actual: Vec<_> = scene
+            .tab_bars
+            .iter()
+            .flat_map(|bar| &bar.tabs)
+            .map(|tab| tab.path.clone())
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(scene.windows.iter().all(|(_, rect)| rect.width == 600));
+        for tab in scene.tab_bars.into_iter().flat_map(|bar| bar.tabs) {
+            assert_eq!(
+                layout.clone().select_tab_at(&tab.path),
+                Some(tab.representative)
+            );
+        }
+        // Removing one tab from a view changes its displayed child index, but
+        // clicking it must still select its original full-tree child.
+        layout.insert_tab(6, Some(&2));
+        let scene = layout.rectangles_with_tabs_in_view(&[3, 4, 5, 6], 600, 400, 0, 8, 24);
+        for tab in scene.tab_bars.into_iter().flat_map(|bar| bar.tabs) {
+            assert_eq!(
+                layout.clone().select_tab_at(&tab.path),
+                Some(tab.representative)
+            );
+        }
+    }
+
+    #[test]
+    fn pruned_tab_represents_selected_descendant_but_drags_complete_child() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert_tab(2, Some(&1));
+        layout.insert(3, Some(&2), SplitDirection::Right);
+        let scene = layout.rectangles_with_tabs_in_view(&[1, 3], 600, 400, 0, 8, 24);
+        let tab = &scene.tab_bars[0].tabs[1];
+        assert_eq!(tab.representative, 3);
+        assert_eq!(tab.path, vec![1]);
+        assert_eq!(layout.select_tab(&tab.representative), Some(3));
+        assert!(layout.root.as_ref().unwrap().visible_contains(&3));
+        let refreshed = layout.rectangles_with_tabs_in_view(&[1, 3], 600, 400, 0, 8, 24);
+        assert_eq!(refreshed.windows[0].0, 3);
+        assert!(layout.dock_tab_at(&tab.path, &[], DropPlacement::Below));
+        let rects = layout.rectangles(600, 400, 0);
+        let rect = |id| rects.iter().find(|(window, _)| *window == id).unwrap().1;
+        assert_eq!(rect(2).y, rect(3).y);
+        assert!(rect(2).y >= rect(1).y + rect(1).height);
+    }
+
+    #[test]
+    fn docking_to_view_edges_preserves_neighbors_and_nested_tab_contents() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        layout.insert(4, Some(&1), SplitDirection::Below);
+        assert!(layout.dock_window(&4, &[2, 3], DropPlacement::Left));
+        let rects = layout.rectangles(800, 600, 0);
+        let rect = |id| rects.iter().find(|(window, _)| *window == id).unwrap().1;
+        assert_eq!(rect(1).height, 600);
+        assert_eq!(rect(4).height, 600);
+        assert!(rect(4).x >= rect(1).x + rect(1).width);
+        assert!(rect(2).x >= rect(4).x + rect(4).width);
+        assert_eq!(rect(2).x, rect(3).x);
+        let before = layout.rectangles(800, 600, 0);
+        assert!(!layout.dock_window(&4, &[4], DropPlacement::Right));
+        assert!(!layout.dock_window(&4, &[], DropPlacement::Tab));
+        assert!(!layout.dock_tab_at(&[99], &[], DropPlacement::Right));
+        assert_eq!(layout.rectangles(800, 600, 0), before);
+
+        layout.insert_tab(5, Some(&2));
+        layout.insert(6, Some(&5), SplitDirection::Below);
+        let path = layout
+            .rectangles_with_tabs(800, 600, 0, 0, 20)
+            .tab_bars
+            .into_iter()
+            .flat_map(|bar| bar.tabs)
+            .find(|tab| tab.representative == 5)
+            .unwrap()
+            .path;
+        assert!(layout.dock_tab_at(&path, &[], DropPlacement::Below));
+        let mut windows = layout.windows();
+        windows.sort_unstable();
+        assert_eq!(windows, vec![1, 2, 3, 4, 5, 6]);
+        assert_tree_invariants(layout.root.as_ref().unwrap());
+        let rects = layout.rectangles(800, 600, 0);
+        let moved: Vec<_> = rects
+            .iter()
+            .filter(|(id, _)| *id == 5 || *id == 6)
+            .collect();
+        assert_eq!(moved.len(), 2);
+        assert!(
+            moved
+                .iter()
+                .all(|(_, rect)| rect.y >= 300 && rect.width == 800)
+        );
+    }
+
+    #[test]
     fn hidden_tab_headers_keep_group_bounds_and_exact_paths() {
         let mut layout = Layout::default();
         layout.insert_tab(1, None);
@@ -1536,6 +1964,117 @@ mod tests {
             }
             for (window, _) in scene.windows {
                 assert!(root.visible_contains(&window));
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_views_preserve_paths_bounds_and_original_tree() {
+        for root in small_trees(1, 4) {
+            let layout = Layout { root: Some(root) };
+            let before = layout.rectangles_with_tabs(101, 79, 3, 7, 11);
+            for mask in 0_u8..16 {
+                let selection: Vec<_> = (1..=4).filter(|id| mask & (1 << (id - 1)) != 0).collect();
+                for (width, height) in [(0, 0), (1, 3), (101, 79)] {
+                    let scene =
+                        layout.rectangles_with_tabs_in_view(&selection, width, height, 3, 7, 11);
+                    let mut visible = Vec::new();
+                    for (window, _) in &scene.windows {
+                        assert!(selection.is_empty() || selection.contains(window));
+                        assert!(!visible.contains(window));
+                        visible.push(*window);
+                    }
+                    assert!(!visible.is_empty());
+                    let rects: Vec<_> = scene
+                        .windows
+                        .iter()
+                        .map(|(_, rect)| rect)
+                        .chain(scene.tab_bars.iter().map(|bar| &bar.rect))
+                        .collect();
+                    for (index, a) in rects.iter().enumerate() {
+                        assert!(a.x >= 0 && a.y >= 0 && a.width >= 0 && a.height >= 0);
+                        assert!(a.x + a.width <= width && a.y + a.height <= height);
+                        for b in &rects[index + 1..] {
+                            assert!(
+                                a.width == 0
+                                    || a.height == 0
+                                    || b.width == 0
+                                    || b.height == 0
+                                    || a.x + a.width <= b.x
+                                    || b.x + b.width <= a.x
+                                    || a.y + a.height <= b.y
+                                    || b.y + b.height <= a.y
+                            );
+                        }
+                    }
+                    for bar in scene.tab_bars {
+                        assert_eq!(bar.tabs.iter().filter(|tab| tab.active).count(), 1);
+                        for tab in bar.tabs {
+                            let root = layout.root.as_ref().unwrap();
+                            assert!(root.at(&tab.path).unwrap().contains(&tab.representative));
+                            let (_, parent) = tab.path.split_last().unwrap();
+                            assert!(matches!(root.at(parent), Some(Node::Tabs { .. })));
+                            assert!(layout.clone().select_tab_at(&tab.path).is_some());
+                        }
+                    }
+                }
+                let current: Vec<_> = if selection.is_empty() {
+                    layout.windows()
+                } else {
+                    selection.clone()
+                };
+                for target in &current {
+                    if let Some(next) = layout.zoom_in_windows(&selection, target) {
+                        assert!(next.contains(target));
+                        assert!(next.len() < current.len());
+                        assert!(next.iter().all(|window| current.contains(window)));
+                    }
+                }
+                if let Some(parent) = layout.zoom_out_windows(&selection) {
+                    let parent = if parent.is_empty() {
+                        layout.windows()
+                    } else {
+                        parent
+                    };
+                    assert!(parent.len() > current.len());
+                    assert!(current.iter().all(|window| parent.contains(window)));
+                }
+                assert_eq!(layout.rectangles_with_tabs(101, 79, 3, 7, 11), before);
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_edge_docking_preserves_leaves_and_valid_tab_paths() {
+        for root in small_trees(1, 4) {
+            let layout = Layout { root: Some(root) };
+            let paths: Vec<_> = layout
+                .rectangles_with_tabs(101, 79, 3, 7, 11)
+                .tab_bars
+                .into_iter()
+                .flat_map(|bar| bar.tabs)
+                .map(|tab| tab.path)
+                .collect();
+            for placement in [
+                DropPlacement::Left,
+                DropPlacement::Right,
+                DropPlacement::Above,
+                DropPlacement::Below,
+            ] {
+                for source in 1..=4 {
+                    let mut moved = layout.clone();
+                    assert!(moved.dock_window(&source, &[], placement));
+                    assert_layout_invariants(&moved);
+                    let mut moved = layout.clone();
+                    if moved.dock_window(&source, &[1, 3], placement) {
+                        assert_layout_invariants(&moved);
+                    }
+                }
+                for path in &paths {
+                    let mut moved = layout.clone();
+                    assert!(moved.dock_tab_at(path, &[], placement));
+                    assert_layout_invariants(&moved);
+                }
             }
         }
     }

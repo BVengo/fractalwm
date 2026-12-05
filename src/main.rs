@@ -4,6 +4,8 @@ mod handlers;
 mod input;
 mod interaction;
 mod launcher;
+mod navigation;
+mod selection;
 mod state;
 mod text;
 mod winit;
