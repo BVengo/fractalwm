@@ -49,8 +49,8 @@ enum DropAction<T> {
 }
 
 impl Compositor {
-    /// Re-dock beside the visible directional neighbor using the same placement
-    /// policy as pointer drops. The edge of the view stops movement.
+    /// Reorder the focused region with its weight so keyboard movement preserves
+    /// panel sizes. Pointer docking remains an explicit layout/sizing operation.
     pub(crate) fn move_focused(&mut self, direction: FocusDirection, serial: Serial) {
         self.cancel_layout_drag();
         if self.fullscreen_window.is_some() {
@@ -748,16 +748,12 @@ fn move_toward<T: Clone + PartialEq>(
     {
         return false;
     }
-    let Some(target) = direction.neighbor(Some(source), rectangles) else {
-        return false;
-    };
-    let placement = match direction {
-        FocusDirection::Left => DropPlacement::Left,
-        FocusDirection::Right => DropPlacement::Right,
-        FocusDirection::Up => DropPlacement::Above,
-        FocusDirection::Down => DropPlacement::Below,
-    };
-    layout.move_window(source, &target, placement)
+    let visible: Vec<_> = rectangles
+        .iter()
+        .filter(|(_, r)| r.width > 0 && r.height > 0)
+        .map(|(window, _)| window.clone())
+        .collect();
+    layout.reorder_window_in_view(source, direction, &visible)
 }
 
 fn apply_drop<T: Clone + PartialEq>(
@@ -999,12 +995,12 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_and_pointer_moves_apply_the_same_reference_docking_policy() {
+    fn keyboard_keeps_panel_sizes_while_mouse_docking_redistributes_shares() {
         let mut layout = Layout::default();
-        layout.insert(1, None, SplitDirection::Right);
-        layout.insert(2, Some(&1), SplitDirection::Right);
-        layout.insert(3, Some(&2), SplitDirection::Right);
-        layout.insert(4, Some(&3), SplitDirection::Right);
+        for id in 1..=4 {
+            layout.insert(id, Some(&(id - 1)), SplitDirection::Right);
+        }
+        layout.set_split_weights(&[], &[0.1, 0.2, 0.3, 0.4]);
         let scene = layout.rectangles_with_tabs(800, 600, 0, 0, 0);
         let mut pointer = layout.clone();
         assert!(apply_drop(
@@ -1019,17 +1015,26 @@ mod tests {
             FocusDirection::Left,
             &scene.windows
         ));
+        let keyboard = layout.rectangles(800, 600, 0);
         assert_eq!(
-            layout.rectangles(800, 600, 0),
-            pointer.rectangles(800, 600, 0)
+            keyboard
+                .iter()
+                .map(|(id, r)| (*id, r.width))
+                .collect::<Vec<_>>(),
+            [(1, 80), (2, 160), (4, 320), (3, 240)]
         );
-        assert_eq!(layout.windows(), [1, 2, 4, 3]);
-        let after = layout.rectangles(800, 600, 0);
-        assert_eq!(after.iter().find(|(id, _)| *id == 4).unwrap().1.width, 200);
-        // The incoming share is 1/4; other shares remain proportional, rather
-        // than exchanging panel IDs between the original 100px slots.
-        assert_eq!(after[0].1.width, 300);
-        assert_eq!(after[1].1.width, 150);
+        let pointer = pointer.rectangles(800, 600, 0);
+        assert_eq!(
+            pointer.iter().find(|(id, _)| *id == 4).unwrap().1.width,
+            200
+        );
+        assert!(move_toward(
+            &mut layout,
+            &4,
+            FocusDirection::Right,
+            &keyboard
+        ));
+        assert_eq!(layout.rectangles(800, 600, 0), scene.windows);
     }
 
     #[test]

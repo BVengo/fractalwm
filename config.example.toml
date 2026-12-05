@@ -74,9 +74,8 @@ tab_active_text = [0.95, 0.97, 1.0, 1.0]
 # frame_focused = "Meta+Home"
 # view_back = "Meta+bracketleft"
 # view_forward = "Meta+bracketright"
-# Re-dock beside a visible neighbor using the same policy as a mouse edge drop.
-# Aligned groups give the incoming panel an equal share; other shares scale.
-# No wrapping at the view edges.
+# Reorder neighboring panel regions with their sizes; no wrapping at row/column edges.
+# Nested regions move as units. Mouse docking separately uses reference placement rules.
 # move_left = "Meta+H"
 # move_right = "Meta+L"
 # move_up = "Meta+K"

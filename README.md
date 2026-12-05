@@ -43,7 +43,7 @@ FractalWM receives it, so the nested profile avoids those conflicts.
 | Meta+[ / ] | Go back / forward through views |
 | Meta+mouse wheel | Zoom in toward the pointer / out |
 | Meta+right drag | Select a region and frame its panels |
-| Meta+H / J / K / L | Re-dock beside the left/down/up/right neighbor |
+| Meta+H / J / K / L | Reorder left/down/up/right, carrying the panel size |
 | Left drag the gap between panels | Resize that split; Escape restores its starting size |
 | Left drag a window title bar or border | Move the window to another tile |
 | Meta+left drag inside a window | Move a window using its content area |
@@ -71,11 +71,14 @@ Escape cancels it, and an empty selection leaves the view unchanged. New windows
 opened in a framed view join that view. Closing or moving windows preserves the
 remaining view using window identities rather than tree positions.
 
-Panel movement, placement, and proportions follow the [Trellis TypeScript
+Mouse docking, placement, and proportions follow the [Trellis TypeScript
 reference](https://github.com/DanFessler/trellis/tree/55bb3f2b0c81b61d8d902c6d0deb3c50402b14de/packages/core/src/model).
-Keyboard moves re-dock beside the visible directional neighbor and stop at the
-edges. They use the same operation as a mouse edge drop, rather than exchanging
-contents between fixed slots.
+Keyboard moves reorder neighboring regions together with their weights, so panel
+widths travel with columns and heights travel with rows. Moving back restores the
+previous arrangement and sizes. When focus is inside a nested split or tab group,
+the enclosing region on that axis moves as a unit, preserving its contents and
+sizes. Movement stops at the current row or column edge; framed views skip hidden
+siblings. Pixel rounding can account for a one-pixel difference.
 
 Aligned splits form one weighted row or column. Docking at an aligned edge or
 seam gives the incoming panel `1 / (existing siblings + 1)` of that group and
@@ -147,7 +150,7 @@ modifier = "Meta" # or "Ctrl+Alt" for nested testing
 
 This changes inherited keyboard shortcuts, content dragging, region selection,
 and wheel zoom together. Meta+left drag moves a panel; Meta+right drag selects a
-region. Keyboard panel re-docking uses Meta+H/J/K/L (left/down/up/right), or
+region. Keyboard panel reordering uses Meta+H/J/K/L (left/down/up/right), or
 Ctrl+Alt+H/J/K/L in the nested profile. Explicit `[keybindings]` entries remain
 literal and override the profile; `Meta`, `Super`, and `Logo` are aliases in
 shortcut strings. Reload with the current profile's R shortcut to apply changes.

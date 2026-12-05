@@ -564,6 +564,82 @@ impl<T: Clone + PartialEq> Layout<T> {
         )
     }
 
+    /// Reorder a panel region together with its weight. Unlike docking, this
+    /// exchanges existing siblings without redistributing any space. If focus
+    /// is inside a perpendicular split/tab group, that enclosing region moves
+    /// as a unit, preserving its contents and their sizes.
+    pub fn reorder_window_in_view(
+        &mut self,
+        source: &T,
+        direction: FocusDirection,
+        selection: &[T],
+    ) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if !root.visible_contains(source) || (!selection.is_empty() && !selection.contains(source))
+        {
+            return false;
+        }
+        let axis = match direction {
+            FocusDirection::Left | FocusDirection::Right => SplitDirection::Right,
+            FocusDirection::Up | FocusDirection::Down => SplitDirection::Below,
+        };
+        let source_path = root.window_path(source).unwrap();
+        let mut checked = Vec::new();
+        for length in (0..source_path.len()).rev() {
+            let mut path = source_path[..length].to_vec();
+            if !matches!(root.at(&path),Some(Node::Split {direction,..}) if *direction==axis) {
+                continue;
+            }
+            while !path.is_empty()
+                && matches!(root.at(&path[..path.len()-1]),
+                  Some(Node::Split {direction,..}) if *direction==axis)
+            {
+                path.pop();
+            }
+            if checked.contains(&path) {
+                continue;
+            }
+            checked.push(path.clone());
+            let children = root.at(&path).unwrap().aligned(axis);
+            let visible: Vec<_> = children
+                .iter()
+                .enumerate()
+                .filter(|(_, (node, _, _))| {
+                    selection.is_empty() || selection.iter().any(|id| node.contains(id))
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if visible.len() < 2 {
+                continue;
+            }
+            let Some(current) = visible.iter().position(|i| children[*i].0.contains(source)) else {
+                continue;
+            };
+            let neighbor = match direction {
+                FocusDirection::Left | FocusDirection::Up => current.checked_sub(1),
+                FocusDirection::Right | FocusDirection::Down => {
+                    (current + 1 < visible.len()).then_some(current + 1)
+                }
+            };
+            // Stop at this region's edge rather than unexpectedly moving an ancestor.
+            let Some(neighbor) = neighbor else {
+                return false;
+            };
+            let mut children: Vec<_> = children
+                .into_iter()
+                .map(|(node, weight, _)| (node, weight))
+                .collect();
+            children.swap(visible[current], visible[neighbor]);
+            let root = self.root.as_mut().unwrap();
+            *root.at_mut(&path).unwrap() = Node::weighted(axis, children);
+            root.select(source);
+            return true;
+        }
+        false
+    }
+
     /// Set an exact split in basis points (5000 = 50%), clamped to 500–9500.
     /// Invalid paths and unchanged values are harmless. Paths refer to the
     /// source tree rather than a pruned view; precision supports smooth dragging.
