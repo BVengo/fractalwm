@@ -128,6 +128,8 @@ pub struct Tab<T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabBar<T> {
+    /// Entire tab-group region, including its visible content.
+    pub bounds: Rect,
     pub rect: Rect,
     pub tabs: Vec<Tab<T>>,
 }
@@ -281,7 +283,7 @@ impl<T: Clone + PartialEq> Layout<T> {
         let Some((&source_index, parent_path)) = path.split_last() else {
             return false;
         };
-        let Some(Node::Tabs { children, active }) =
+        let Some(Node::Tabs { children, .. }) =
             self.root.as_mut().and_then(|root| root.at_mut(parent_path))
         else {
             return false;
@@ -292,18 +294,142 @@ impl<T: Clone + PartialEq> Layout<T> {
         if source.contains(target) {
             return false;
         }
-        // Reordering siblings must address this bar, even if the destination
-        // representative has a deeper tab group of its own.
-        if placement == DropPlacement::Tab
-            && let Some(target_index) = children.iter().position(|child| child.contains(target))
+        self.move_path(path, target, placement)
+    }
+
+    /// Append a window as a tab in exactly the group addressed by a current
+    /// scene path. A bar's group path is any of its tab paths without its last index.
+    pub fn move_window_to_tab_group(&mut self, source: &T, group_path: &[usize]) -> bool {
+        let Some(source_path) = self.root.as_ref().and_then(|root| root.window_path(source)) else {
+            return false;
+        };
+        self.move_path_to_tab_group(&source_path, group_path)
+    }
+
+    /// Append a complete tab subtree to exactly the addressed tab group.
+    /// Moving a group into itself or one of its descendants is rejected.
+    pub fn move_tab_to_tab_group(&mut self, source_path: &[usize], group_path: &[usize]) -> bool {
+        let Some((_, source_parent)) = source_path.split_last() else {
+            return false;
+        };
+        if !matches!(
+            self.root.as_ref().and_then(|root| root.at(source_parent)),
+            Some(Node::Tabs { .. })
+        ) {
+            return false;
+        }
+        self.move_path_to_tab_group(source_path, group_path)
+    }
+
+    fn move_path_to_tab_group(&mut self, source_path: &[usize], group_path: &[usize]) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        if root.at(source_path).is_none()
+            || !matches!(root.at(group_path), Some(Node::Tabs { .. }))
+            || group_path.starts_with(source_path)
         {
-            let moved = children.remove(source_index);
-            let insert_index = target_index + usize::from(source_index > target_index);
-            children.insert(insert_index, moved);
-            *active = insert_index;
+            return false;
+        }
+        if let Some((&index, parent)) = source_path.split_last()
+            && parent == group_path
+        {
+            let Node::Tabs { children, active } =
+                self.root.as_mut().unwrap().at_mut(group_path).unwrap()
+            else {
+                unreachable!()
+            };
+            let moved = children.remove(index);
+            let selected = moved.first_visible().clone();
+            children.push(moved);
+            *active = children.len() - 1;
+            self.root.as_mut().unwrap().select(&selected);
             return true;
         }
-        self.move_path(path, target, placement)
+        let destination = root.path_after_detach(source_path, group_path);
+        let (remaining, moved) = self.root.take().unwrap().detach(source_path);
+        let mut root = remaining.expect("destination group survives");
+        let selected = moved.first_visible().clone();
+        let Node::Tabs { children, active } =
+            root.at_mut(&destination).expect("relocated destination")
+        else {
+            unreachable!("destination remains a group")
+        };
+        children.push(moved);
+        *active = children.len() - 1;
+        root.select(&selected);
+        self.root = Some(root);
+        true
+    }
+
+    /// Find the nearest enclosing tab group, including groups around hidden
+    /// windows. Returns a current tree path suitable for exact bar operations.
+    pub fn tab_group_path(&self, source: &T) -> Option<Vec<usize>> {
+        let root = self.root.as_ref()?;
+        let path = root.window_path(source)?;
+        (0..path.len())
+            .rev()
+            .find(|&length| matches!(root.at(&path[..length]), Some(Node::Tabs { .. })))
+            .map(|length| path[..length].to_vec())
+    }
+
+    /// Tear a window out of its nearest enclosing tab region, splitting that
+    /// entire region at the requested side. Other windows keep their hierarchy.
+    pub fn detach_window(&mut self, source: &T, placement: DropPlacement) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let Some(path) = root.window_path(source) else {
+            return false;
+        };
+        let Some(group_length) = (0..path.len())
+            .rev()
+            .find(|&length| matches!(root.at(&path[..length]), Some(Node::Tabs { .. })))
+        else {
+            return false;
+        };
+        self.detach_path(&path, &path[..group_length], placement)
+    }
+
+    /// Tear a complete tab child out to an edge of its enclosing group region.
+    pub fn detach_tab_at(&mut self, path: &[usize], placement: DropPlacement) -> bool {
+        let Some((_, parent)) = path.split_last() else {
+            return false;
+        };
+        if !matches!(
+            self.root.as_ref().and_then(|root| root.at(parent)),
+            Some(Node::Tabs { .. })
+        ) {
+            return false;
+        }
+        self.detach_path(path, parent, placement)
+    }
+
+    fn detach_path(
+        &mut self,
+        source_path: &[usize],
+        group_path: &[usize],
+        placement: DropPlacement,
+    ) -> bool {
+        if placement == DropPlacement::Tab {
+            return false;
+        }
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        if root.at(source_path).is_none() {
+            return false;
+        }
+        let group = root.at_mut(group_path).unwrap();
+        let (remaining, moved) = group.clone().detach(&source_path[group_path.len()..]);
+        let selected = moved.first_visible().clone();
+        *group = Node::split_around(
+            remaining.expect("other tab children survive"),
+            moved,
+            placement,
+        );
+        root.select(&selected);
+        true
     }
 
     fn move_path(&mut self, path: &[usize], target: &T, placement: DropPlacement) -> bool {
@@ -539,6 +665,61 @@ impl<T: Clone + PartialEq> Node<T> {
         }
     }
 
+    // Follow an unaffected destination through container collapse and sibling
+    // index shifts caused by removing another subtree.
+    fn path_after_detach(&self, source: &[usize], destination: &[usize]) -> Vec<usize> {
+        let Some((&destination_index, destination_rest)) = destination.split_first() else {
+            return Vec::new();
+        };
+        let (&source_index, source_rest) =
+            source.split_first().expect("destination is outside source");
+        if source_index == destination_index {
+            let mut path = self
+                .at(&[source_index])
+                .unwrap()
+                .path_after_detach(source_rest, destination_rest);
+            path.insert(0, source_index);
+            return path;
+        }
+        let whole_child = source_rest.is_empty();
+        let child_count = match self {
+            Self::Split { .. } => 2,
+            Self::Tabs { children, .. } => children.len(),
+            Self::Window(_) => unreachable!(),
+        };
+        if whole_child && child_count == 2 {
+            return destination_rest.to_vec();
+        }
+        let mut path = destination_rest.to_vec();
+        let index = destination_index
+            - usize::from(
+                whole_child
+                    && matches!(self, Self::Tabs { .. })
+                    && source_index < destination_index,
+            );
+        path.insert(0, index);
+        path
+    }
+
+    fn split_around(existing: Self, moved: Self, placement: DropPlacement) -> Self {
+        let direction = if matches!(placement, DropPlacement::Left | DropPlacement::Right) {
+            SplitDirection::Right
+        } else {
+            SplitDirection::Below
+        };
+        let (first, second) = if matches!(placement, DropPlacement::Left | DropPlacement::Above) {
+            (moved, existing)
+        } else {
+            (existing, moved)
+        };
+        Self::Split {
+            direction,
+            ratio: 50,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
     // A validated path is detached in one traversal; single-child containers collapse.
     fn detach(self, path: &[usize]) -> (Option<Self>, Self) {
         let Some((&index, rest)) = path.split_first() else {
@@ -610,9 +791,9 @@ impl<T: Clone + PartialEq> Node<T> {
                 .iter()
                 .position(|child| child.contains(target))
                 .unwrap();
-            // A tab drop joins the nearest existing group around the target,
-            // preserving complete split subtrees as individual tabs.
-            if placement == DropPlacement::Tab && !children[index].has_tab_around(target) {
+            // A content drop joins only the tab group directly around the tile.
+            // An outer tab containing a split must keep its other tiles visible.
+            if placement == DropPlacement::Tab && matches!(children[index], Self::Window(_)) {
                 children.insert(index + 1, node);
                 *active = index + 1;
                 return;
@@ -635,40 +816,8 @@ impl<T: Clone + PartialEq> Node<T> {
                 children: vec![existing, node],
                 active: 1,
             },
-            _ => {
-                let direction = if matches!(placement, DropPlacement::Left | DropPlacement::Right) {
-                    SplitDirection::Right
-                } else {
-                    SplitDirection::Below
-                };
-                let (first, second) =
-                    if matches!(placement, DropPlacement::Left | DropPlacement::Above) {
-                        (node, existing)
-                    } else {
-                        (existing, node)
-                    };
-                Self::Split {
-                    direction,
-                    ratio: 50,
-                    first: Box::new(first),
-                    second: Box::new(second),
-                }
-            }
+            _ => Self::split_around(existing, node, placement),
         };
-    }
-
-    fn has_tab_around(&self, target: &T) -> bool {
-        match self {
-            Self::Window(_) => false,
-            Self::Tabs { .. } => true,
-            Self::Split { first, second, .. } => {
-                if first.contains(target) {
-                    first.has_tab_around(target)
-                } else {
-                    second.has_tab_around(target)
-                }
-            }
-        }
     }
 
     fn resize(&mut self, target: &T, direction: FocusDirection, delta: i32) -> bool {
@@ -953,7 +1102,7 @@ impl<T: Clone + PartialEq> Node<T> {
                         }
                     })
                     .collect();
-                bars.push(TabBar { rect, tabs });
+                bars.push(TabBar { bounds, rect, tabs });
             }
             path.push(*active);
             children[*active].arrange(
@@ -1039,6 +1188,110 @@ impl<T: Clone + PartialEq> Node<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_center_drops_localize_tabs_inside_an_outer_tabbed_split() {
+        let mut layout = Layout::default();
+        layout.insert_tab(1, None);
+        layout.insert_tab(2, Some(&1));
+        layout.insert(3, Some(&2), SplitDirection::Right);
+        layout.insert(4, Some(&3), SplitDirection::Below);
+        // Moving the hidden outer tab into tile 3 must keep tile 2 and 4 visible.
+        assert!(layout.move_window(&1, &3, DropPlacement::Tab));
+        assert_eq!(visible(&layout), [2, 1, 4]);
+        assert_eq!(layout.tab_group_path(&1), Some(vec![1, 0]));
+        assert_eq!(layout.cycle_tab(&1, false), Some(3));
+        assert_eq!(visible(&layout), [2, 3, 4]);
+        layout.insert_tab(5, Some(&2));
+        layout.insert(6, Some(&5), SplitDirection::Below);
+        assert!(layout.move_tab_at(&[0, 1], &3, DropPlacement::Tab));
+        assert_eq!(visible(&layout), [2, 5, 6, 4]);
+        assert_eq!(layout.cycle_tab(&5, false), Some(1));
+        assert_eq!(visible(&layout), [2, 1, 4]);
+    }
+
+    #[test]
+    fn exact_bar_merges_survive_ancestor_collapse_and_reject_cycles() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert_tab(3, Some(&2));
+        layout.insert(4, Some(&3), SplitDirection::Below);
+        layout.insert_tab(5, Some(&4));
+        assert!(layout.move_window_to_tab_group(&1, &[1]));
+        // The root split collapsed, but the destination remains the outer group.
+        assert_eq!(layout.windows(), [2, 3, 4, 5, 1]);
+        assert_eq!(visible(&layout), [1]);
+        let before = layout.rectangles_with_tabs(1000, 1000, 0, 0, 20);
+        assert!(!layout.move_tab_to_tab_group(&[1], &[1, 1]));
+        assert!(!layout.move_window_to_tab_group(&99, &[]));
+        assert!(!layout.move_window_to_tab_group(&2, &[99]));
+        assert!(!layout.move_tab_to_tab_group(&[99], &[]));
+        assert_eq!(layout.rectangles_with_tabs(1000, 1000, 0, 0, 20), before);
+        assert!(layout.move_window_to_tab_group(&3, &[]));
+        assert_eq!(visible(&layout), [3]);
+        assert_eq!(layout.windows(), [2, 4, 5, 1, 3]);
+        // Move a whole tabbed split into a different exact bar.
+        layout.select_tab(&4);
+        layout.insert(6, Some(&4), SplitDirection::Right);
+        layout.insert_tab(7, Some(&6));
+        layout.insert(8, Some(&3), SplitDirection::Right);
+        layout.insert_tab(9, Some(&8));
+        assert!(layout.move_tab_to_tab_group(&[1], &[3, 1]));
+        let mut windows = layout.windows();
+        windows.sort_unstable();
+        assert_eq!(windows, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn tab_tear_out_splits_the_group_region_and_preserves_nested_content() {
+        let mut layout = Layout::default();
+        layout.insert_tab(1, None);
+        layout.insert_tab(2, Some(&1));
+        assert!(layout.detach_tab_at(&[1], DropPlacement::Right));
+        assert_eq!(visible(&layout), [1, 2]);
+        assert_eq!(layout.rectangles(1000, 800, 0)[0].1.width, 500);
+        assert_eq!(layout.tab_group_path(&1), None);
+        assert!(!layout.detach_window(&1, DropPlacement::Left));
+        assert!(!layout.detach_tab_at(&[0], DropPlacement::Below));
+        layout.insert_tab(3, Some(&2));
+        layout.insert(4, Some(&3), SplitDirection::Below);
+        layout.insert_tab(5, Some(&4));
+        let scene = layout.rectangles_with_tabs(1000, 800, 0, 0, 24);
+        assert_eq!(
+            scene.tab_bars[0].bounds,
+            Rect {
+                x: 500,
+                y: 0,
+                width: 500,
+                height: 800
+            }
+        );
+        assert!(layout.detach_tab_at(&[1, 1], DropPlacement::Above));
+        assert_eq!(visible(&layout), [1, 3, 5, 2]);
+        assert_eq!(layout.cycle_tab(&5, false), Some(4));
+        assert_eq!(visible(&layout), [1, 3, 4, 2]);
+        assert!(!layout.detach_tab_at(&[1, 0], DropPlacement::Tab));
+        assert!(!layout.detach_tab_at(&[99], DropPlacement::Left));
+        assert!(!layout.detach_window(&99, DropPlacement::Left));
+    }
+
+    #[test]
+    fn tearing_out_a_leaf_keeps_its_split_siblings_in_the_old_tab() {
+        let mut layout = Layout::default();
+        layout.insert_tab(1, None);
+        layout.insert_tab(2, Some(&1));
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        assert_eq!(layout.tab_group_path(&3), Some(vec![]));
+        assert!(layout.detach_window(&3, DropPlacement::Right));
+        assert_eq!(layout.windows(), [1, 2, 3]);
+        assert_eq!(visible(&layout), [2, 3]);
+        assert_eq!(layout.cycle_tab(&2, false), Some(1));
+        assert_eq!(visible(&layout), [1, 3]);
+        let rectangles = layout.rectangles(1000, 800, 0);
+        assert_eq!(rectangles[0].1.width, 500);
+        assert_eq!(rectangles[1].1.x, 500);
+    }
 
     #[test]
     fn focus_uses_rendered_rectangles_and_skips_invisible_content() {
@@ -1251,7 +1504,41 @@ mod tests {
                 }
             }
             for bar in layout.rectangles_with_tabs(1000, 1000, 0, 0, 20).tab_bars {
+                let group_path = bar.tabs[0].path[..bar.tabs[0].path.len() - 1].to_vec();
+                for source in 1..=4 {
+                    let mut moved = layout.clone();
+                    moved.move_window_to_tab_group(&source, &group_path);
+                    assert_layout_invariants(&moved);
+                    for direction in [
+                        DropPlacement::Left,
+                        DropPlacement::Right,
+                        DropPlacement::Above,
+                        DropPlacement::Below,
+                    ] {
+                        let mut detached = layout.clone();
+                        detached.detach_window(&source, direction);
+                        assert_layout_invariants(&detached);
+                    }
+                }
                 for tab in bar.tabs {
+                    for destination_bar in
+                        layout.rectangles_with_tabs(1000, 1000, 0, 0, 20).tab_bars
+                    {
+                        let group = &destination_bar.tabs[0].path;
+                        let mut moved = layout.clone();
+                        moved.move_tab_to_tab_group(&tab.path, &group[..group.len() - 1]);
+                        assert_layout_invariants(&moved);
+                    }
+                    for direction in [
+                        DropPlacement::Left,
+                        DropPlacement::Right,
+                        DropPlacement::Above,
+                        DropPlacement::Below,
+                    ] {
+                        let mut detached = layout.clone();
+                        detached.detach_tab_at(&tab.path, direction);
+                        assert_layout_invariants(&detached);
+                    }
                     let mut selected = layout.clone();
                     assert_eq!(selected.select_tab_at(&tab.path), Some(tab.representative));
                     assert!(
@@ -1402,7 +1689,11 @@ mod tests {
         layout.insert(3, Some(&2), SplitDirection::Right);
         layout.insert_tab(4, Some(&2));
         let scene = layout.rectangles_with_tabs(100, 100, 0, 0, 20);
-        assert!(layout.move_tab_at(&scene.tab_bars[0].tabs[0].path, &4, DropPlacement::Tab));
+        assert!(layout.reorder_tab_at(
+            &scene.tab_bars[0].tabs[0].path,
+            &scene.tab_bars[0].tabs[1].path,
+            false
+        ));
         assert_eq!(layout.windows(), [2, 4, 3, 1]);
         assert_eq!(visible(&layout), [1]);
         assert_eq!(layout.cycle_tab(&1, false), Some(4));
