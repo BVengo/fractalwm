@@ -93,10 +93,10 @@ impl TextRenderer {
             .map(|run| run.line_w.ceil() as i32)
             .max()
             .unwrap_or(0);
-        if self.widths.len() == WIDTH_CACHE_LIMIT {
-            if let Some(oldest) = self.width_order.pop_front() {
-                self.widths.remove(&oldest);
-            }
+        if self.widths.len() == WIDTH_CACHE_LIMIT
+            && let Some(oldest) = self.width_order.pop_front()
+        {
+            self.widths.remove(&oldest);
         }
         self.widths.insert(text.to_owned(), width);
         self.width_order.push_back(text.to_owned());
@@ -212,7 +212,7 @@ mod tests {
         let lower = text.pixels("Terminal", 200, 24, [1.0; 4]);
         let upper = text.pixels("TERMINAL", 200, 24, [1.0; 4]);
         assert_ne!(lower, upper, "case must survive rasterization");
-        assert!(lower.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(lower.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
         assert!(
             text.measure("WWW") > text.measure("iii"),
             "titles use proportional type"
@@ -255,11 +255,17 @@ mod tests {
                 .all(|byte| *byte == 0)
         );
         let pixels = text.pixels("Title", 40, 24, [1.0, 0.5, 0.25, 0.5]);
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
-        assert!(pixels.chunks_exact(4).all(|pixel| pixel[0] <= pixel[3]
-            && pixel[1] <= pixel[3]
-            && pixel[2] <= pixel[3]
-            && pixel[3] <= 128));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[0] <= pixel[3]
+                    && pixel[1] <= pixel[3]
+                    && pixel[2] <= pixel[3]
+                    && pixel[3] <= 128)
+        );
         let _ = text.rasterize("A long title that needs an ellipsis", 1, 1, [1.0; 4]);
     }
 }
