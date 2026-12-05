@@ -28,3 +28,21 @@ cargo test --workspace --all-features --locked
 ```
 
 GitHub Actions runs these checks on pushes and pull requests.
+
+## Runtime smoke test
+
+The optional runtime test needs Python 3, Xvfb (`xvfb-run`), `xdotool`, Alacritty,
+libX11, and Mesa software rendering. It starts its own X server and private Wayland
+runtime directory, leaving the current desktop untouched:
+
+```sh
+cargo build --locked
+xvfb-run -a python3 tests/runtime_smoke.py
+```
+
+The test checks application focus while creating and cycling tabs, splitting
+inside a tab, navigating past hidden tabs, resizing, and shutting down. A second
+run verifies a TOML configuration that remaps launch to Super+Return. Both runs
+check configuration reload and that invalid reloads preserve the active shortcuts. Application
+logs use stable launch indices, and subprocess calls and focus waits have timeouts.
+Failures print compositor logs and relevant application events.
