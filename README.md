@@ -33,7 +33,8 @@ cargo run --locked
 | Ctrl+Alt+R | Reload configuration |
 | Ctrl+Alt+Shift+Arrow keys | Grow the focused tile toward a split boundary |
 | Ctrl+Alt+F | Toggle fullscreen for the focused window |
-| Ctrl+Alt+left drag | Move a window to another tile |
+| Left drag a window title bar or border | Move the window to another tile |
+| Ctrl+Alt+left drag inside a window | Move a window using its content area |
 | Left click / drag a tab | Select / move that tab and its contents |
 | Escape during a drag | Cancel the move |
 
@@ -46,9 +47,11 @@ Tab insertion stays selected until another insertion mode is chosen with H or V.
 Launch another window with Ctrl+Alt+Enter after selecting a mode. Tabs can contain
 split layouts, and tab switching wraps within the nearest enclosing tab group.
 Inactive tabs are hidden and do not receive keyboard or pointer input. Click a
-visible tab bar to select a tab. Tab labels currently use a compact uppercase
-ASCII font; unsupported characters display as `?`. Drag a tab to move its entire
-contents, including nested splits. Ctrl+Alt+drag inside a window moves just that window. Drop near a
+visible tab bar to select a tab. Tabs use the actual window title, preserving
+case and Unicode, and size to their titles from the left edge. Long titles are
+ellipsized and tabs shrink when their bar fills. Drag a tab to move its entire
+contents, including nested splits. Drag a window’s title bar or border to move
+just that window; Ctrl+Alt+drag inside its content area works too. Drop near a
 tile's edge to split it, or in its center/on a tab to combine into tabs. A drop
 preview shows the destination; release outside a tile cancels the move.
 
@@ -56,6 +59,11 @@ Split resizing changes the nearest boundary in the chosen direction by five
 percentage points, with limits to keep both sides usable. Fullscreen fills the
 output and preserves the layout underneath; toggling it off restores that layout.
 Focusing another window also leaves fullscreen.
+
+Dragging works in the nested compositor window. Arrange at least two windows or
+tabs to have a destination: drop near a tile’s edge to create a split or in its
+center to create tabs. A host desktop can intercept modifier gestures before
+FractalWM receives them; title-bar, border, and tab dragging need no modifiers.
 
 ### Configuration
 
@@ -77,7 +85,7 @@ a rejected reload keeps the previous settings.
 ### Build requirements
 
 Use stable Rust and development libraries for Wayland, xkbcommon and EGL, plus
-an OpenGL ES capable graphics stack. On Arch/EndeavourOS:
+an OpenGL ES capable graphics stack and an installed sans-serif font. On Arch/EndeavourOS:
 
 ```sh
 sudo pacman -S --needed wayland libxkbcommon libglvnd alacritty

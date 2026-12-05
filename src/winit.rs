@@ -7,7 +7,7 @@ use smithay::{
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
-    reexports::calloop::EventLoop,
+    reexports::{calloop::EventLoop, winit::window::CursorIcon},
     utils::Transform,
 };
 
@@ -81,6 +81,13 @@ pub fn init_winit(
 
                     state.process_input_event(event);
 
+                    backend
+                        .window()
+                        .set_cursor(if state.pointer_drag.is_some() {
+                            CursorIcon::Grabbing
+                        } else {
+                            CursorIcon::Default
+                        });
                     if state.insert_mode != previous_direction {
                         backend.window().set_title(window_title(state.insert_mode));
                     }

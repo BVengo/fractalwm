@@ -48,6 +48,7 @@ pub struct Compositor {
     pub(crate) fullscreen_window: Option<Window>,
     pub(crate) insert_mode: InsertMode,
     pub(crate) config: Config,
+    pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
     pub(crate) intercepted_keys: Vec<Keycode>,
     pub(crate) pointer_drag: Option<crate::interaction::PointerDrag>,
     pub(crate) intercepted_buttons: Vec<u32>,
@@ -115,6 +116,7 @@ impl Compositor {
             fullscreen_window: None,
             insert_mode: InsertMode::Split(SplitDirection::Right),
             config,
+            text: std::cell::RefCell::new(crate::text::TextRenderer::new()?),
             intercepted_keys: Vec::new(),
             pointer_drag: None,
             intercepted_buttons: Vec::new(),
@@ -445,9 +447,9 @@ impl Compositor {
         let scene = self.decoration_scene();
         // Decorations own their pixels, including while clients still have an old buffer.
         if scene
-            .tabs
+            .bars
             .iter()
-            .any(|tab| crate::decorations::contains(tab.rect, position))
+            .any(|bar| crate::decorations::contains(*bar, position))
         {
             return None;
         }

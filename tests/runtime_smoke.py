@@ -33,7 +33,7 @@ def client():
     with (directory / f"client-{index}.log").open("w") as output:
         os.dup2(output.fileno(), 1)
         os.dup2(output.fileno(), 2)
-    os.execvp("alacritty", ["alacritty", "--print-events", "--config-file", "/dev/null", "-e", "cat"])
+    os.execvp("alacritty", ["alacritty", "--title", f"Notes {index}", "--print-events", "--config-file", "/dev/null", "-e", "cat"])
 
 
 def run(*arguments):
@@ -109,7 +109,7 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
     environment.pop("WAYLAND_SOCKET", None)
     environment.pop("WAYLAND_DEBUG", None)
     environment.update(XDG_RUNTIME_DIR=str(directory), FRACTAL_SMOKE_DIR=str(directory),
-                       LIBGL_ALWAYS_SOFTWARE="1", RUST_LOG="fractalwm=info,warn")
+                       LIBGL_ALWAYS_SOFTWARE="1", RUST_LOG="fractalwm=debug,warn")
     compositor_log = directory / "compositor.log"
 
     def client_logs():
@@ -213,7 +213,25 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
                 run("xdotool", "click", "1")
                 wait_until(lambda: enters(index) > before, "click selects graphical tab")
 
-            click_tab(width - margin - 30, 1)
+            click_tab(margin + 150, 1)
+            # Border and native title-bar drags need no modifier keys. Cancel both
+            # to retain the split for the existing content-drag scenario.
+            mouse(margin, height // 2)
+            run("xdotool", "mousedown", "1")
+            mouse(width - 100, height // 2)
+            wait_until(lambda: "Starting border layout drag" in compositor_log.read_text(), "plain border drag")
+            key("Escape")
+            run("xdotool", "mouseup", "1")
+            mouse(width - 150, margin + appearance.get("tab_height", 28) + border + 15)
+            run("xdotool", "mousedown", "1")
+            mouse(width // 4, height // 2)
+            wait_until(lambda: "Starting titlebar layout drag" in compositor_log.read_text(), "native titlebar drag")
+            key("Escape")
+            run("xdotool", "mouseup", "1")
+            before = enters(1)
+            mouse(width // 4, height // 2)
+            run("xdotool", "click", "1")
+            wait_until(lambda: enters(1) > before, "ordinary client input after titlebar drag")
             # Move the right window into a tab with the left window.
             before = enters(2)
             mouse(width - 100, height // 2)
@@ -229,14 +247,14 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             # Move the first root tab after the last, retaining its contents.
             mouse(margin + 30, margin + 10)
             run("xdotool", "mousedown", "1")
-            mouse(width - margin - 30, margin + 10)
+            mouse(margin + 280, margin + 10)
             run("xdotool", "mouseup", "1")
             before = enters(1)
             key("ctrl+alt+Page_Down")
             wait_until(lambda: enters(1) > before, "reordered root tab retains its contents")
-            click_tab(width - margin - 30, 0)
+            click_tab(margin + 250, 0)
             # Move the same tab back before the first tab.
-            mouse(width - margin - 30, margin + 10)
+            mouse(margin + 280, margin + 10)
             run("xdotool", "mousedown", "1")
             mouse(margin + 30, margin + 10)
             run("xdotool", "mouseup", "1")
@@ -247,10 +265,10 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             # Cancel a move that would reorder the first tab to the end.
             mouse(margin + 30, margin + 10)
             run("xdotool", "mousedown", "1")
-            mouse(width - margin - 30, margin + 10)
+            mouse(margin + 280, margin + 10)
             key("Escape")
             run("xdotool", "mouseup", "1")
-            click_tab(width - margin - 30, 2)
+            click_tab(margin + 250, 2)
             click_tab(margin + 30, 0)
             capture("tabs")
             # A successful reload changes both appearance and the launch shortcut.
@@ -336,7 +354,7 @@ def main():
         print(json.dumps({"result": "passed", "scenarios": results, "checks": [
             "tab creation and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
             "split proportion resizing", "fullscreen and layout restoration",
-            "clickable tabs", "window drag into tabs", "bidirectional tab reordering and drag cancellation",
+            "clickable tabs", "window drag into tabs", "plain border and native titlebar dragging", "bidirectional tab reordering and drag cancellation",
             "resize and tab restoration", "remapped launch binding", "valid and invalid configuration reload",
             "clean compositor and client shutdown"]}, indent=2))
 
