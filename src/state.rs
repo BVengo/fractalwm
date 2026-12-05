@@ -29,7 +29,7 @@ use crate::{
     config::Config,
     launcher::{LaunchCommand, Launcher},
 };
-use fractal_core::{FocusDirection, Layout, Rect, SplitDirection};
+use fractal_core::{FocusDirection, Layout, SplitDirection};
 use smithay::input::keyboard::Keycode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,32 +173,12 @@ impl Compositor {
 
     /// Apply the recursive layout without depending on Space's stacking order.
     pub fn arrange(&mut self) {
-        let Some(output) = self.space.outputs().next() else {
-            return;
-        };
-
-        let Some(geometry) = self.space.output_geometry(output) else {
-            return;
-        };
-
-        let rectangles = if let Some(window) = &self.fullscreen_window {
-            vec![(
-                window.clone(),
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: geometry.size.w,
-                    height: geometry.size.h,
-                },
-            )]
-        } else {
-            self.layout.rectangles_with_gap(
-                geometry.size.w,
-                geometry.size.h,
-                self.config.appearance.margin,
-                self.config.appearance.gap,
-            )
-        };
+        let rectangles: Vec<_> = self
+            .decoration_scene()
+            .windows
+            .into_iter()
+            .map(|tile| (tile.window, tile.content))
+            .collect();
         for window in self.layout.windows() {
             if !rectangles
                 .iter()
@@ -214,11 +194,8 @@ impl Compositor {
                 continue;
             }
 
-            self.space.map_element(
-                window.clone(),
-                (geometry.loc.x + rect.x, geometry.loc.y + rect.y),
-                false,
-            );
+            self.space
+                .map_element(window.clone(), (rect.x, rect.y), false);
 
             let toplevel = window.toplevel().unwrap();
             toplevel.with_pending_state(|state| {
@@ -246,7 +223,11 @@ impl Compositor {
         // Layout changes can replace the surface beneath a stationary pointer.
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
-            let under = self.surface_under(location);
+            let under = if self.pointer_drag.is_some() {
+                None
+            } else {
+                self.surface_under(location)
+            };
             pointer.motion(
                 self,
                 under,
@@ -300,28 +281,22 @@ impl Compositor {
     }
 
     pub(crate) fn focus_direction(&mut self, direction: FocusDirection, serial: Serial) {
-        let Some(geometry) = self
-            .space
-            .outputs()
-            .next()
-            .and_then(|output| self.space.output_geometry(output))
-        else {
-            return;
-        };
-        let focused_window = self.focused_window();
-        if let Some(window) = self.layout.neighbor_with_gap(
-            focused_window.as_ref(),
-            direction,
-            geometry.size.w,
-            geometry.size.h,
-            self.config.appearance.margin,
-            self.config.appearance.gap,
-        ) {
+        if self.fullscreen_window.is_some() {
+            self.set_fullscreen(None);
+        }
+        let rectangles: Vec<_> = self
+            .decoration_scene()
+            .windows
+            .into_iter()
+            .map(|tile| (tile.window, tile.content))
+            .collect();
+        if let Some(window) = direction.neighbor(self.focused_window().as_ref(), &rectangles) {
             self.focus_window(Some(&window), serial);
         }
     }
 
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
+        self.cancel_layout_drag();
         let focused_window = self.focused_window();
         let window = Window::new_wayland_window(surface);
 
@@ -368,6 +343,7 @@ impl Compositor {
     }
 
     pub(crate) fn remove_window(&mut self, surface: &ToplevelSurface) {
+        self.cancel_layout_drag();
         let window = self
             .layout
             .windows()
@@ -386,6 +362,7 @@ impl Compositor {
 
     /// Change only the view; the recursive layout remains intact.
     pub(crate) fn set_fullscreen(&mut self, window: Option<Window>) {
+        self.cancel_layout_drag();
         if self.fullscreen_window == window {
             return;
         }
@@ -462,13 +439,32 @@ impl Compositor {
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space
-            .element_under(position)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(position - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(s, p)| (s, (p + location).to_f64()))
-            })
+        if self.pointer_drag.is_some() {
+            return None;
+        }
+        let scene = self.decoration_scene();
+        // Decorations own their pixels, including while clients still have an old buffer.
+        if scene
+            .tabs
+            .iter()
+            .any(|tab| crate::decorations::contains(tab.rect, position))
+        {
+            return None;
+        }
+        self.space.elements().rev().find_map(|window| {
+            let location = self.space.element_location(window)?;
+            let in_content = scene.windows.iter().any(|tile| {
+                tile.window == *window && crate::decorations::contains(tile.content, position)
+            });
+            let types = if in_content {
+                WindowSurfaceType::ALL
+            } else {
+                WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE
+            };
+            window
+                .surface_under(position - location.to_f64(), types)
+                .map(|(surface, offset)| (surface, (offset + location).to_f64()))
+        })
     }
 }
 

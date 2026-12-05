@@ -7,6 +7,8 @@ import ctypes.util
 import fcntl
 import json
 import os
+import re
+import tomllib
 from pathlib import Path
 import shlex
 import shutil
@@ -95,7 +97,7 @@ def close_window(window):
         x11.XCloseDisplay(display)
 
 
-def smoke(binary, config, launch_key, directory):
+def smoke(binary, config, launch_key, directory, screenshots=None):
     directory.mkdir(mode=0o700)
     local_config = directory / "config.toml"
     local_config.write_text(config.read_text())
@@ -122,6 +124,12 @@ def smoke(binary, config, launch_key, directory):
     def enters(index):
         return focus_count(index, True)
 
+    def client_size(index):
+        path = directory / f"client-{index}.log"
+        events = re.findall(r"Resized\(PhysicalSize \{ width: (\d+), height: (\d+) \}\)",
+                            path.read_text(errors="replace")) if path.exists() else []
+        return tuple(map(int, events[-1])) if events else None
+
     with compositor_log.open("w") as output:
         process = subprocess.Popen([str(binary), "--config", str(local_config), "--command", str(wrapper)],
                                    cwd=ROOT, env=environment, stdout=output, stderr=subprocess.STDOUT,
@@ -136,6 +144,10 @@ def smoke(binary, config, launch_key, directory):
 
             window = wait_until(window_id, "compositor window")
             run("xdotool", "windowfocus", window)
+
+            def capture(name):
+                if screenshots:
+                    run("import", "-window", window, str(screenshots / f"{directory.name}-{name}.png"))
 
             def key(shortcut):
                 run("xdotool", "key", "--clearmodifiers", "--window", window, shortcut)
@@ -160,18 +172,94 @@ def smoke(binary, config, launch_key, directory):
             wait_until(lambda: enters(1) > second_enters, "directional focus inside split tab")
             if enters(0) != hidden_enters:
                 raise RuntimeError("Directional navigation focused a hidden tab")
-            run("xdotool", "windowsize", window, "801", "601")
-            wait_until(lambda: "WIDTH=801" in run("xdotool", "getwindowgeometry", "--shell", window)
-                       and "HEIGHT=601" in run("xdotool", "getwindowgeometry", "--shell", window),
+            display_width, display_height = map(int, run("xdotool", "getdisplaygeometry").split())
+            # Keep the whole window inside Xvfb so pointer coordinates cannot be clamped.
+            width, height = min(801, display_width - 20), min(601, display_height - 20)
+            if width < 400 or height < 300:
+                raise RuntimeError("Runtime test needs an X display of at least 420x320")
+            run("xdotool", "windowsize", window, str(width), str(height))
+            wait_until(lambda: f"WIDTH={width}" in run("xdotool", "getwindowgeometry", "--shell", window)
+                       and f"HEIGHT={height}" in run("xdotool", "getwindowgeometry", "--shell", window),
                        "compositor resize")
+            # Resize a real split, then ensure fullscreen restores that exact size.
+            appearance = tomllib.loads(local_config.read_text()).get("appearance", {})
+            margin = appearance.get("margin", 16)
+            gap = appearance.get("gap", 16)
+            border = appearance.get("border_width", 2)
+            expected_width = (width - 2 * margin - gap) // 2 - 2 * border
+            original_size = wait_until(lambda: client_size(1) if client_size(1)
+                                      and client_size(1)[0] == expected_width else None,
+                                      "client acknowledges resized output")
+            key("ctrl+alt+shift+Right")
+            grown_size = wait_until(lambda: client_size(1) if client_size(1)
+                                    and client_size(1)[0] > original_size[0] else None,
+                                    "split proportion increased")
+            capture("split")
+            key("ctrl+alt+f")
+            wait_until(lambda: client_size(1) == (width, height), "fullscreen fills output")
+            capture("fullscreen")
+            key("ctrl+alt+f")
+            wait_until(lambda: client_size(1) == grown_size, "fullscreen restores split proportion")
             key("ctrl+alt+Page_Up")
             wait_until(lambda: enters(0) > hidden_enters, "restore first tab after resize")
+
+            def mouse(x, y):
+                run("xdotool", "mousemove", "--window", window, str(x), str(y))
+                time.sleep(0.15)
+
+            def click_tab(x, index):
+                before = enters(index)
+                mouse(x, margin + 10)
+                run("xdotool", "click", "1")
+                wait_until(lambda: enters(index) > before, "click selects graphical tab")
+
+            click_tab(width - margin - 30, 1)
+            # Move the right window into a tab with the left window.
+            before = enters(2)
+            mouse(width - 100, height // 2)
+            run("xdotool", "keydown", "ctrl", "keydown", "alt", "mousedown", "1")
+            mouse(width // 4, height // 2)
+            capture("drop-preview")
+            run("xdotool", "mouseup", "1", "keyup", "alt", "keyup", "ctrl")
+            wait_until(lambda: enters(2) > before, "window drag focuses moved window")
+            before = enters(1)
+            key("ctrl+alt+Page_Up")
+            wait_until(lambda: enters(1) > before, "window drop creates selectable tab")
+            click_tab(margin + 30, 0)
+            # Move the first root tab after the last, retaining its contents.
+            mouse(margin + 30, margin + 10)
+            run("xdotool", "mousedown", "1")
+            mouse(width - margin - 30, margin + 10)
+            run("xdotool", "mouseup", "1")
+            before = enters(1)
+            key("ctrl+alt+Page_Down")
+            wait_until(lambda: enters(1) > before, "reordered root tab retains its contents")
+            click_tab(width - margin - 30, 0)
+            # Move the same tab back before the first tab.
+            mouse(width - margin - 30, margin + 10)
+            run("xdotool", "mousedown", "1")
+            mouse(margin + 30, margin + 10)
+            run("xdotool", "mouseup", "1")
+            before = enters(1)
+            key("ctrl+alt+Page_Down")
+            wait_until(lambda: enters(1) > before, "tab can move before a destination")
+            click_tab(margin + 30, 0)
+            # Cancel a move that would reorder the first tab to the end.
+            mouse(margin + 30, margin + 10)
+            run("xdotool", "mousedown", "1")
+            mouse(width - margin - 30, margin + 10)
+            key("Escape")
+            run("xdotool", "mouseup", "1")
+            click_tab(width - margin - 30, 2)
+            click_tab(margin + 30, 0)
+            capture("tabs")
             # A successful reload changes both appearance and the launch shortcut.
-            local_config.write_text('[keybindings]\nlaunch = "Super+F12"\n[appearance]\nmargin = 28\ngap = 8\nbackground = [0.2, 0.1, 0.1, 1.0]\n')
+            local_config.write_text('[keybindings]\nlaunch = "Super+F12"\n[appearance]\nmargin = 28\ngap = 8\nborder_width = 6\ntab_height = 36\nborder_active = [0.9, 0.5, 0.3, 1.0]\ntab_active = [0.4, 0.2, 0.1, 1.0]\nbackground = [0.2, 0.1, 0.1, 1.0]\n')
             key("ctrl+alt+r")
             wait_until(lambda: "Configuration reloaded" in compositor_log.read_text(), "valid configuration reload")
             key("super+F12")
             wait_until(lambda: enters(3), "launch with reloaded shortcut")
+            capture("reloaded-appearance")
             local_config.write_text('[appearance]\ngap = -1\n')
             key("ctrl+alt+r")
             wait_until(lambda: "Configuration reload rejected" in compositor_log.read_text(), "invalid reload rejection")
@@ -221,6 +309,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/fractalwm")
     parser.add_argument("--config", type=Path, default=ROOT / "config.example.toml",
                         help="default-bindings config to exercise before the remapped configuration")
+    parser.add_argument("--screenshots", type=Path, help="save review screenshots (requires ImageMagick import)")
     parser.add_argument("--client", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.client:
@@ -228,6 +317,11 @@ def main():
     for dependency in ["alacritty", "xdotool"]:
         if not shutil.which(dependency):
             parser.error(f"missing dependency: {dependency}")
+    if arguments.screenshots:
+        if not shutil.which("import"):
+            parser.error("--screenshots requires ImageMagick import")
+        arguments.screenshots.mkdir(parents=True, exist_ok=True)
+        arguments.screenshots = arguments.screenshots.resolve()
     if not os.environ.get("DISPLAY"):
         parser.error("run under xvfb-run -a to provide an isolated X server")
     if not arguments.binary.is_file():
@@ -235,12 +329,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="fractalwm-smoke-") as temporary:
         directory = Path(temporary)
         results = [smoke(arguments.binary.resolve(), arguments.config.resolve(),
-                         "ctrl+alt+Return", directory / "defaults")]
+                         "ctrl+alt+Return", directory / "defaults", arguments.screenshots)]
         remapped = directory / "remapped.toml"
         remapped.write_text('[keybindings]\nlaunch = "Super+Return"\n[appearance]\nmargin = 24\ngap = 12\n')
-        results.append(smoke(arguments.binary.resolve(), remapped, "super+Return", directory / "remapped"))
+        results.append(smoke(arguments.binary.resolve(), remapped, "super+Return", directory / "remapped", arguments.screenshots))
         print(json.dumps({"result": "passed", "scenarios": results, "checks": [
             "tab creation and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
+            "split proportion resizing", "fullscreen and layout restoration",
+            "clickable tabs", "window drag into tabs", "bidirectional tab reordering and drag cancellation",
             "resize and tab restoration", "remapped launch binding", "valid and invalid configuration reload",
             "clean compositor and client shutdown"]}, indent=2))
 

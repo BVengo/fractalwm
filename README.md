@@ -46,8 +46,9 @@ Tab insertion stays selected until another insertion mode is chosen with H or V.
 Launch another window with Ctrl+Alt+Enter after selecting a mode. Tabs can contain
 split layouts, and tab switching wraps within the nearest enclosing tab group.
 Inactive tabs are hidden and do not receive keyboard or pointer input. Click a
-visible tab bar to select a tab. Drag a tab to move its entire contents, including
-nested splits. Ctrl+Alt+drag inside a window moves just that window. Drop near a
+visible tab bar to select a tab. Tab labels currently use a compact uppercase
+ASCII font; unsupported characters display as `?`. Drag a tab to move its entire
+contents, including nested splits. Ctrl+Alt+drag inside a window moves just that window. Drop near a
 tile's edge to split it, or in its center/on a tab to combine into tabs. A drop
 preview shows the destination; release outside a tile cancels the move.
 

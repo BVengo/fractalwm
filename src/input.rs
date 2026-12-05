@@ -113,7 +113,11 @@ impl Compositor {
                 let pointer = self.seat.get_pointer().unwrap();
 
                 self.update_layout_drag(pos);
-                let under = if self.pointer_drag.is_some() { None } else { self.surface_under(pos) };
+                let under = if self.pointer_drag.is_some() {
+                    None
+                } else {
+                    self.surface_under(pos)
+                };
 
                 pointer.motion(
                     self,
@@ -132,7 +136,11 @@ impl Compositor {
                 let button = event.button_code();
                 let button_state = event.state();
 
-                if let Some(index) = self.intercepted_buttons.iter().position(|candidate| *candidate == button) {
+                if let Some(index) = self
+                    .intercepted_buttons
+                    .iter()
+                    .position(|candidate| *candidate == button)
+                {
                     if button_state == ButtonState::Released {
                         self.intercepted_buttons.remove(index);
                         if button == 0x110 {
@@ -145,13 +153,20 @@ impl Compositor {
                     self.intercepted_buttons.push(button);
                     return;
                 }
-                if button == 0x110 && button_state == ButtonState::Pressed
+                if button == 0x110
+                    && button_state == ButtonState::Pressed
                     && self.begin_layout_drag(pointer.current_location(), serial)
                 {
                     self.intercepted_buttons.push(button);
-                    pointer.motion(self, None, &MotionEvent {
-                        location: pointer.current_location(), serial, time: event.time_msec(),
-                    });
+                    pointer.motion(
+                        self,
+                        None,
+                        &MotionEvent {
+                            location: pointer.current_location(),
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
                     pointer.frame(self);
                     return;
                 }
@@ -177,7 +192,9 @@ impl Compositor {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
-                if self.pointer_drag.is_some() { return; }
+                if self.pointer_drag.is_some() {
+                    return;
+                }
                 const PIXELS_PER_SCROLL_STEP: f64 = 15.0;
                 const V120_UNITS_PER_STEP: f64 = 120.0;
 
