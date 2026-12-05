@@ -240,6 +240,42 @@ impl<T: Clone + PartialEq> Layout<T> {
         self.move_path(&path, target, placement)
     }
 
+    /// Reorder two children of the same tab bar, placing the source before or
+    /// after the destination. Paths must come from the current layout scene.
+    /// Invalid paths and drops onto the source leave the layout unchanged.
+    pub fn reorder_tab_at(
+        &mut self,
+        source_path: &[usize],
+        target_path: &[usize],
+        before: bool,
+    ) -> bool {
+        let Some((&source_index, source_parent)) = source_path.split_last() else {
+            return false;
+        };
+        let Some((&target_index, target_parent)) = target_path.split_last() else {
+            return false;
+        };
+        if source_parent != target_parent || source_index == target_index {
+            return false;
+        }
+        let Some(Node::Tabs { children, active }) = self
+            .root
+            .as_mut()
+            .and_then(|root| root.at_mut(source_parent))
+        else {
+            return false;
+        };
+        if source_index >= children.len() || target_index >= children.len() {
+            return false;
+        }
+        let moved = children.remove(source_index);
+        let target_index = target_index - usize::from(source_index < target_index);
+        let insert_index = target_index + usize::from(!before);
+        children.insert(insert_index, moved);
+        *active = insert_index;
+        true
+    }
+
     /// Move exactly the tab child represented by a current scene path.
     pub fn move_tab_at(&mut self, path: &[usize], target: &T, placement: DropPlacement) -> bool {
         let Some((&source_index, parent_path)) = path.split_last() else {
@@ -1316,6 +1352,46 @@ mod tests {
         assert!(!layout.move_tab_at(&[], &1, DropPlacement::Tab));
         assert_eq!(layout.select_tab(&99), None);
         assert_eq!(layout.select_tab_at(&[99]), None);
+    }
+
+    #[test]
+    fn exact_tab_paths_reorder_before_and_after_in_both_directions() {
+        let mut layout = Layout::default();
+        layout.insert_tab(1, None);
+        layout.insert_tab(2, Some(&1));
+        assert!(layout.reorder_tab_at(&[1], &[0], true));
+        assert_eq!(layout.windows(), [2, 1]);
+        assert_eq!(visible(&layout), [2]);
+        assert!(layout.reorder_tab_at(&[0], &[1], false));
+        assert_eq!(layout.windows(), [1, 2]);
+        assert_eq!(visible(&layout), [2]);
+        layout.insert_tab(3, Some(&2));
+        assert!(layout.reorder_tab_at(&[0], &[2], true));
+        assert_eq!(layout.windows(), [2, 1, 3]);
+        assert_eq!(visible(&layout), [1]);
+        assert!(layout.reorder_tab_at(&[2], &[0], false));
+        assert_eq!(layout.windows(), [2, 3, 1]);
+        assert_eq!(visible(&layout), [3]);
+        layout.insert(4, Some(&3), SplitDirection::Below);
+        layout.insert_tab(5, Some(&4));
+        let scene = layout.rectangles_with_tabs(1000, 1000, 0, 0, 24);
+        let outer = &scene.tab_bars[0].tabs;
+        assert!(layout.reorder_tab_at(&outer[1].path, &outer[0].path, true));
+        assert_eq!(layout.windows(), [3, 4, 5, 2, 1]);
+        assert_eq!(visible(&layout), [3, 5]);
+        let before = layout.rectangles_with_tabs(1000, 1000, 0, 0, 24);
+        for (source, target) in [
+            (&[][..], &[0][..]),
+            (&[0][..], &[0][..]),
+            (&[99][..], &[0][..]),
+            (&[0][..], &[99][..]),
+            (&[0][..], &[0, 1, 0][..]),
+            (&[0, 0][..], &[0, 1][..]),
+        ] {
+            assert!(!layout.reorder_tab_at(source, target, true));
+            assert!(!layout.reorder_tab_at(source, target, false));
+            assert_eq!(layout.rectangles_with_tabs(1000, 1000, 0, 0, 24), before);
+        }
     }
 
     #[test]
