@@ -240,7 +240,7 @@ impl DecorationRenderer {
             } else {
                 appearance.tab_text
             };
-            solids.push((tab.rect, background));
+            // Elements stack front to back, so the separator precedes the fill.
             // A small separator keeps adjacent tabs visible even with identical colors.
             solids.push((
                 Rect {
@@ -251,13 +251,8 @@ impl DecorationRenderer {
                 },
                 appearance.border_passive,
             ));
-            let padding = appearance.tab_padding.min(tab.rect.width.max(0) / 2);
-            let label = Rect {
-                x: tab.rect.x + padding,
-                y: tab.rect.y,
-                width: tab.rect.width - 2 * padding,
-                height: tab.rect.height,
-            };
+            solids.push((tab.rect, background));
+            let label = label_rect(tab.rect, appearance.tab_padding);
             if label.width > 0 && label.height > 0 {
                 labels.push((window_title(&tab.window), label, text_color));
             }
@@ -358,6 +353,17 @@ fn window_title(window: &Window) -> String {
 
 fn premultiply([r, g, b, a]: [f32; 4]) -> [f32; 4] {
     [r * a, g * a, b * a, a]
+}
+
+fn label_rect(tab: Rect, padding: i32) -> Rect {
+    let padding = padding.max(0).min(tab.width.max(0) / 2);
+    let height = tab.height.min(18);
+    Rect {
+        x: tab.x + padding,
+        y: tab.y + (tab.height - height) / 2,
+        width: (tab.width - 2 * padding).min(4096),
+        height,
+    }
 }
 
 fn label_buffer(text: &str, width: i32, height: i32, color: [f32; 4]) -> MemoryRenderBuffer {
@@ -468,6 +474,25 @@ fn glyph(character: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tab_labels_center_and_clip_within_available_space() {
+        for width in 0..100 {
+            for height in 0..100 {
+                let tab = Rect {
+                    x: 3,
+                    y: 5,
+                    width,
+                    height,
+                };
+                let label = label_rect(tab, 8);
+                assert!(label.x >= tab.x && label.y >= tab.y);
+                assert!(label.x + label.width <= tab.x + tab.width);
+                assert!(label.y + label.height <= tab.y + tab.height);
+                assert!((2 * label.y + label.height - 2 * tab.y - tab.height).abs() <= 1);
+            }
+        }
+    }
+
     #[test]
     fn insets_leave_content_within_tiny_tiles() {
         for width in 0..20 {
