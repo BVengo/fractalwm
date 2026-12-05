@@ -15,7 +15,7 @@ use smithay::{
     utils::Transform,
 };
 
-use crate::{CalloopData, Compositor};
+use crate::{CalloopData, Compositor, state::InsertMode};
 use fractal_core::SplitDirection;
 
 pub fn init_winit(
@@ -27,9 +27,7 @@ pub fn init_winit(
 
     let (mut backend, winit) = winit::init()?;
 
-    backend
-        .window()
-        .set_title(window_title(state.split_direction));
+    backend.window().set_title(window_title(state.insert_mode));
 
     let mode = Mode {
         size: backend.window_size(),
@@ -78,20 +76,22 @@ pub fn init_winit(
                     state.arrange();
                 }
                 WinitEvent::Input(event) => {
-                    let previous_direction = state.split_direction;
+                    let previous_direction = state.insert_mode;
 
                     state.process_input_event(event);
 
-                    if state.split_direction != previous_direction {
-                        backend
-                            .window()
-                            .set_title(window_title(state.split_direction));
+                    if state.insert_mode != previous_direction {
+                        backend.window().set_title(window_title(state.insert_mode));
                     }
                 }
                 WinitEvent::Redraw => {
-                    if let Err(error) =
-                        render_frame(&mut backend, &output, &state.space, &mut damage_tracker)
-                    {
+                    if let Err(error) = render_frame(
+                        &mut backend,
+                        &output,
+                        &state.space,
+                        &mut damage_tracker,
+                        state.config.appearance.background,
+                    ) {
                         tracing::error!(%error, "Failed to render frame");
 
                         state.loop_signal.stop();
@@ -124,10 +124,11 @@ pub fn init_winit(
     Ok(())
 }
 
-fn window_title(direction: SplitDirection) -> &'static str {
-    match direction {
-        SplitDirection::Right => "FractalWM | next split: right | Ctrl+Alt+H/V/Enter",
-        SplitDirection::Below => "FractalWM | next split: below | Ctrl+Alt+H/V/Enter",
+fn window_title(mode: InsertMode) -> &'static str {
+    match mode {
+        InsertMode::Split(SplitDirection::Right) => "FractalWM | next window: split right",
+        InsertMode::Split(SplitDirection::Below) => "FractalWM | next window: split below",
+        InsertMode::Tab => "FractalWM | next window: tab",
     }
 }
 
@@ -136,6 +137,7 @@ fn render_frame(
     output: &Output,
     space: &Space<Window>,
     damage_tracker: &mut OutputDamageTracker,
+    background: [f32; 4],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let damage = {
         let (renderer, mut framebuffer) = backend.bind()?;
@@ -157,7 +159,7 @@ fn render_frame(
             [space],
             &[],
             damage_tracker,
-            [0.1, 0.1, 0.1, 1.0],
+            background,
         )?;
 
         result.damage.cloned()

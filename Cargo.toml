@@ -9,6 +9,8 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 fractal-core = { path = "crates/fractal-core" }
 smithay = { version = "=0.7.0", default-features = false, features = [
     "backend_winit",

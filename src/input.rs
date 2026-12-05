@@ -5,20 +5,17 @@ use smithay::{
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::{FilterResult, Keysym},
+        keyboard::FilterResult,
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
 };
 
-use crate::state::Compositor;
+use crate::{
+    config::Action,
+    state::{Compositor, InsertMode},
+};
 use fractal_core::{FocusDirection, SplitDirection};
-
-enum Shortcut {
-    Split(SplitDirection),
-    Launch,
-    Focus(FocusDirection),
-}
 
 impl Compositor {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -50,25 +47,16 @@ impl Compositor {
                             return FilterResult::Intercept(None);
                         }
 
-                        if key_state != KeyState::Pressed
-                            || !shortcuts_allowed
-                            || !modifiers.ctrl
-                            || !modifiers.alt
-                            || modifiers.shift
-                            || modifiers.logo
-                        {
+                        if key_state != KeyState::Pressed || !shortcuts_allowed {
                             return FilterResult::Forward;
                         }
 
-                        let shortcut = match key.modified_sym() {
-                            Keysym::h | Keysym::H => Shortcut::Split(SplitDirection::Right),
-                            Keysym::v | Keysym::V => Shortcut::Split(SplitDirection::Below),
-                            Keysym::Return => Shortcut::Launch,
-                            Keysym::Left => Shortcut::Focus(FocusDirection::Left),
-                            Keysym::Right => Shortcut::Focus(FocusDirection::Right),
-                            Keysym::Up => Shortcut::Focus(FocusDirection::Up),
-                            Keysym::Down => Shortcut::Focus(FocusDirection::Down),
-                            _ => return FilterResult::Forward,
+                        let Some(shortcut) = state
+                            .config
+                            .keybindings
+                            .action(modifiers, key.modified_sym())
+                        else {
+                            return FilterResult::Forward;
                         };
 
                         state.intercepted_keys.push(keycode);
@@ -78,16 +66,24 @@ impl Compositor {
                 );
 
                 match shortcut.flatten() {
-                    Some(Shortcut::Split(direction)) => {
-                        self.split_direction = direction;
-                        tracing::info!(?direction, "Next window split direction selected");
+                    Some(Action::SplitRight) => {
+                        self.insert_mode = InsertMode::Split(SplitDirection::Right)
                     }
-                    Some(Shortcut::Launch) => {
+                    Some(Action::SplitBelow) => {
+                        self.insert_mode = InsertMode::Split(SplitDirection::Below)
+                    }
+                    Some(Action::TabNew) => self.insert_mode = InsertMode::Tab,
+                    Some(Action::Launch) => {
                         if let Err(error) = self.launch_window() {
                             tracing::warn!(%error, "Could not launch application");
                         }
                     }
-                    Some(Shortcut::Focus(direction)) => self.focus_direction(direction, serial),
+                    Some(Action::FocusLeft) => self.focus_direction(FocusDirection::Left, serial),
+                    Some(Action::FocusRight) => self.focus_direction(FocusDirection::Right, serial),
+                    Some(Action::FocusUp) => self.focus_direction(FocusDirection::Up, serial),
+                    Some(Action::FocusDown) => self.focus_direction(FocusDirection::Down, serial),
+                    Some(Action::TabNext) => self.cycle_tab(false, serial),
+                    Some(Action::TabPrevious) => self.cycle_tab(true, serial),
                     None => {}
                 }
             }

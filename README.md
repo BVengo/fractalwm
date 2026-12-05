@@ -28,11 +28,30 @@ cargo run --locked
 | Ctrl+Alt+V | Place the next window below the focused window |
 | Ctrl+Alt+Enter | Launch another instance of the configured application |
 | Ctrl+Alt+Arrow keys | Focus the nearest tile in that direction |
+| Ctrl+Alt+T | Place the next window in a tab beside the focused window |
+| Ctrl+Alt+Page Down / Page Up | Switch to the next / previous tab |
 
 
 Focus navigation follows the tile geometry, preferring windows aligned with the
 current tile. It stops at the layout's edges. If no window is focused, an arrow
 shortcut selects the first visible tile.
+
+Tab insertion stays selected until another insertion mode is chosen with H or V.
+Launch another window with Ctrl+Alt+Enter after selecting a mode. Tabs can contain
+split layouts, and tab switching wraps within the nearest enclosing tab group.
+Inactive tabs are hidden and do not receive keyboard or pointer input. This first
+implementation uses keyboard controls; graphical tab bars are still to come.
+
+### Configuration
+
+Settings load from `~/.config/fractalwm/config.toml`, or
+`$XDG_CONFIG_HOME/fractalwm/config.toml` when `XDG_CONFIG_HOME` is an absolute path.
+A missing default file uses built-in defaults. For development, use the checked-in
+[config.example.toml](config.example.toml):
+
+```sh
+cargo run --locked -- --config ./config.example.toml
+```
 
 ### Build requirements
 

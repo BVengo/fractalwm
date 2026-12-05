@@ -26,10 +26,17 @@ use smithay::{
 
 use crate::{
     CalloopData,
+    config::Config,
     launcher::{LaunchCommand, Launcher},
 };
 use fractal_core::{FocusDirection, Layout, SplitDirection};
 use smithay::input::keyboard::Keycode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InsertMode {
+    Split(SplitDirection),
+    Tab,
+}
 
 pub struct Compositor {
     pub start_time: std::time::Instant,
@@ -38,7 +45,8 @@ pub struct Compositor {
 
     pub space: Space<Window>,
     pub(crate) layout: Layout<Window>,
-    pub(crate) split_direction: SplitDirection,
+    pub(crate) insert_mode: InsertMode,
+    pub(crate) config: Config,
     pub(crate) intercepted_keys: Vec<Keycode>,
     launcher: Launcher,
     pub loop_signal: LoopSignal,
@@ -60,6 +68,7 @@ impl Compositor {
         event_loop: &mut EventLoop<CalloopData>,
         display: Display<Self>,
         command: LaunchCommand,
+        config: Config,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let start_time = std::time::Instant::now();
 
@@ -100,7 +109,8 @@ impl Compositor {
 
             space,
             layout,
-            split_direction: SplitDirection::Right,
+            insert_mode: InsertMode::Split(SplitDirection::Right),
+            config,
             intercepted_keys: Vec::new(),
             launcher: Launcher::new(command),
             loop_signal,
@@ -165,7 +175,20 @@ impl Compositor {
             return;
         };
 
-        let rectangles = self.layout.rectangles(geometry.size.w, geometry.size.h, 16);
+        let rectangles = self.layout.rectangles_with_gap(
+            geometry.size.w,
+            geometry.size.h,
+            self.config.appearance.margin,
+            self.config.appearance.gap,
+        );
+        for window in self.layout.windows() {
+            if !rectangles
+                .iter()
+                .any(|(visible, rect)| *visible == window && rect.width > 0 && rect.height > 0)
+            {
+                self.space.unmap_elem(&window);
+            }
+        }
 
         for (window, rect) in rectangles {
             if rect.width == 0 || rect.height == 0 {
@@ -197,6 +220,22 @@ impl Compositor {
                 toplevel.send_pending_configure();
             }
         }
+
+        // Layout changes can replace the surface beneath a stationary pointer.
+        if let Some(pointer) = self.seat.get_pointer() {
+            let location = pointer.current_location();
+            let under = self.surface_under(location);
+            pointer.motion(
+                self,
+                under,
+                &smithay::input::pointer::MotionEvent {
+                    location,
+                    serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                    time: self.start_time.elapsed().as_millis() as u32,
+                },
+            );
+            pointer.frame(self);
+        }
     }
 
     pub(crate) fn launch_window(&mut self) -> std::io::Result<()> {
@@ -225,12 +264,13 @@ impl Compositor {
             return;
         };
         let focused_window = self.focused_window();
-        if let Some(window) = self.layout.neighbor(
+        if let Some(window) = self.layout.neighbor_with_gap(
             focused_window.as_ref(),
             direction,
             geometry.size.w,
             geometry.size.h,
-            16,
+            self.config.appearance.margin,
+            self.config.appearance.gap,
         ) {
             self.focus_window(Some(&window), serial);
         }
@@ -240,13 +280,37 @@ impl Compositor {
         let focused_window = self.focused_window();
         let window = Window::new_wayland_window(surface);
 
-        self.layout.insert(
-            window.clone(),
-            focused_window.as_ref(),
-            self.split_direction,
-        );
+        match self.insert_mode {
+            InsertMode::Split(direction) => {
+                self.layout
+                    .insert(window.clone(), focused_window.as_ref(), direction);
+            }
+            InsertMode::Tab => self
+                .layout
+                .insert_tab(window.clone(), focused_window.as_ref()),
+        }
         self.arrange();
-        self.focus_window(Some(&window), smithay::utils::SERIAL_COUNTER.next_serial());
+        let focus = if self.space.element_location(&window).is_some() {
+            Some(window)
+        } else {
+            self.space.elements().next_back().cloned()
+        };
+        self.focus_window(focus.as_ref(), smithay::utils::SERIAL_COUNTER.next_serial());
+    }
+
+    pub(crate) fn cycle_tab(&mut self, backwards: bool, serial: Serial) {
+        let Some(focused) = self.focused_window() else {
+            return;
+        };
+        if let Some(window) = self.layout.cycle_tab(&focused, backwards) {
+            self.arrange();
+            let focus = if self.space.element_location(&window).is_some() {
+                Some(window)
+            } else {
+                self.space.elements().next_back().cloned()
+            };
+            self.focus_window(focus.as_ref(), serial);
+        }
     }
 
     pub(crate) fn remove_window(&mut self, surface: &ToplevelSurface) {
@@ -277,8 +341,8 @@ impl Compositor {
             self.space.raise_element(window, false);
         }
 
-        for candidate in self.space.elements() {
-            let activated = window == Some(candidate);
+        for candidate in self.layout.windows() {
+            let activated = window == Some(&candidate);
 
             candidate.set_activated(activated);
 
