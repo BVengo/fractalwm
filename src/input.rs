@@ -15,6 +15,51 @@ use crate::{config::Action, state::Compositor};
 use fractal_core::FocusDirection;
 
 impl Compositor {
+    /// The host may take focus while keys/buttons are held, then consume their
+    /// releases. Reset the seat so returning cannot leave a modifier or drag stuck.
+    pub(crate) fn release_host_input(&mut self) {
+        self.cancel_layout_drag();
+        self.cancel_region_selection();
+        self.cancel_seam_drag();
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        if let Some(pointer) = self.seat.get_pointer() {
+            for button in self.held_buttons.clone() {
+                let event = ButtonEvent {
+                    button,
+                    state: ButtonState::Released,
+                    serial,
+                    time,
+                };
+                if !self.intercepted_buttons.contains(&button) {
+                    pointer.button(self, &event);
+                } else {
+                    self.release_client_drag_button(&event);
+                }
+            }
+            pointer.frame(self);
+            self.finish_layout_drag(pointer.current_location(), serial);
+        }
+        self.finish_seam_drag();
+        self.finish_region_selection(serial);
+        self.held_buttons.clear();
+        self.intercepted_buttons.clear();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            for key in keyboard.pressed_keys() {
+                let intercepted = self.intercepted_keys.contains(&key);
+                keyboard.input(self, key, KeyState::Released, serial, time, |_, _, _| {
+                    if intercepted {
+                        FilterResult::Intercept(None::<()>)
+                    } else {
+                        FilterResult::Forward
+                    }
+                });
+            }
+        }
+        self.intercepted_keys.clear();
+        self.zoom_scroll.reset();
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
@@ -48,11 +93,14 @@ impl Compositor {
                             return FilterResult::Forward;
                         }
 
-                        if (state.pointer_drag.is_some() || state.region_selection.is_some())
+                        if (state.pointer_drag.is_some()
+                            || state.region_selection.is_some()
+                            || state.seam_drag.is_some())
                             && key.modified_sym() == Keysym::Escape
                         {
                             state.cancel_layout_drag();
                             state.cancel_region_selection();
+                            state.cancel_seam_drag();
                             state.intercepted_keys.push(keycode);
                             return FilterResult::Intercept(None);
                         }
@@ -67,6 +115,7 @@ impl Compositor {
 
                         state.cancel_layout_drag();
                         state.cancel_region_selection();
+                        state.cancel_seam_drag();
                         state.intercepted_keys.push(keycode);
 
                         FilterResult::Intercept(Some(shortcut))
@@ -116,9 +165,13 @@ impl Compositor {
 
                 let pointer = self.seat.get_pointer().unwrap();
 
+                self.update_seam_drag(pos);
                 self.update_layout_drag(pos);
                 self.update_region_selection(pos);
-                let under = if self.pointer_drag.is_some() || self.region_selection.is_some() {
+                let under = if self.pointer_drag.is_some()
+                    || self.region_selection.is_some()
+                    || self.seam_drag.is_some()
+                {
                     None
                 } else {
                     self.surface_under(pos)
@@ -163,6 +216,9 @@ impl Compositor {
                 {
                     if button_state == ButtonState::Released {
                         self.intercepted_buttons.remove(index);
+                        if button == 0x110 && self.seam_drag.is_some() {
+                            self.finish_seam_drag();
+                        }
                         if self.layout_drag_button() == Some(button) {
                             self.release_client_drag_button(&ButtonEvent {
                                 button,
@@ -179,9 +235,28 @@ impl Compositor {
                     return;
                 }
                 if button_state == ButtonState::Pressed
-                    && (self.pointer_drag.is_some() || self.region_selection.is_some())
+                    && (self.pointer_drag.is_some()
+                        || self.region_selection.is_some()
+                        || self.seam_drag.is_some())
                 {
                     self.intercepted_buttons.push(button);
+                    return;
+                }
+                if button == 0x110
+                    && button_state == ButtonState::Pressed
+                    && self.begin_seam_drag(pointer.current_location())
+                {
+                    self.intercepted_buttons.push(button);
+                    pointer.motion(
+                        self,
+                        None,
+                        &MotionEvent {
+                            location: pointer.current_location(),
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
+                    pointer.frame(self);
                     return;
                 }
                 if button == 0x111
@@ -240,7 +315,10 @@ impl Compositor {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
-                if self.pointer_drag.is_some() || self.region_selection.is_some() {
+                if self.pointer_drag.is_some()
+                    || self.region_selection.is_some()
+                    || self.seam_drag.is_some()
+                {
                     return;
                 }
                 let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
@@ -256,7 +334,7 @@ impl Compositor {
                     let serial = SERIAL_COUNTER.next_serial();
                     for _ in 0..steps.unsigned_abs() {
                         if steps < 0 {
-                            self.zoom_in(serial);
+                            self.zoom_in_at_pointer(serial);
                         } else {
                             self.zoom_out(serial);
                         }

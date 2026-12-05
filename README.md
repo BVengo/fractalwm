@@ -35,15 +35,16 @@ FractalWM receives it, so the nested profile avoids those conflicts.
 | Meta+Arrow keys | Focus the nearest tile in that direction |
 | Meta+Page Down / Page Up | Switch to the next / previous tab |
 | Meta+R | Reload configuration |
-| Meta+Shift+Arrow keys | Grow the focused tile toward a split boundary |
+| Meta+Shift+Arrow keys | Move the nearest horizontal or vertical split seam |
 | Meta+F | Toggle fullscreen for the focused window |
-| Meta+= / - | Step into the region under the pointer / out to its parent |
+| Meta+Plus / Minus (also =) | Step into the focused panel’s region / out to its parent |
 | Meta+Home | Frame the focused panel |
 | Meta+Space | Show the complete layout |
 | Meta+[ / ] | Go back / forward through views |
 | Meta+mouse wheel | Zoom in toward the pointer / out |
 | Meta+right drag | Select a region and frame its panels |
-| Meta+H / J / K / L | Move the focused panel beside its directional neighbor |
+| Meta+H / J / K / L | Swap the focused panel with its left/down/up/right neighbor |
+| Left drag the gap between panels | Resize that split; Escape restores its starting size |
 | Left drag a window title bar or border | Move the window to another tile |
 | Meta+left drag inside a window | Move a window using its content area |
 | Left click / drag a tab | Select / move that tab and its contents |
@@ -54,8 +55,10 @@ Focus navigation follows the tile geometry, preferring windows aligned with the
 current tile. It stops at the layout's edges. If no window is focused, an arrow
 shortcut selects the first visible tile.
 
-Zooming steps through the recursive hierarchy toward the panel under the pointer,
-with keyboard focus as a fallback. Framing a panel or a group makes it fill the
+Keyboard zoom steps through the recursive hierarchy toward the focused panel;
+the pointer position does not affect it. Plus (Shift+= on many keyboards), equals,
+and keypad + zoom in; minus and keypad - zoom out. Meta+wheel zooms toward the
+panel under the pointer. Framing a panel or a group makes it fill the
 available layout area while keeping the underlying arrangement intact. Zoom out
 to reveal its parent, or show everything to return to the complete desktop. View
 history remembers up to 64 transitions. These views currently reflow real clients
@@ -68,7 +71,11 @@ Escape cancels it, and an empty selection leaves the view unchanged. New windows
 opened in a framed view join that view. Closing or moving windows preserves the
 remaining view using window identities rather than tree positions.
 
-Keyboard panel moves use the visible directional neighbor and stop at the edges.
+Keyboard panel moves swap the focused panel with its visible directional neighbor
+and stop at the edges. The slots keep their split proportions, so a panel takes
+the size of its destination and the other panel takes its old slot. Moving back
+restores the same arrangement and sizes. Mouse docking creates new splits or tabs;
+its preview shows the resulting region before release.
 To dock beside the entire current region, drag a panel or tab into the outer
 24 pixels of the compositor output. The preview names the view edge being used;
 dragging a tab carries its complete nested layout.
@@ -91,9 +98,16 @@ including nested splits. Tabs use the actual window title, preserve case and
 Unicode, and size to their titles from the left edge. Long titles are ellipsized
 and tabs shrink when their bar fills.
 
-Split resizing changes the nearest boundary in the chosen direction by five
-percentage points, with limits to keep both sides usable. Fullscreen fills the
-output and preserves the layout underneath; toggling it off restores that layout.
+Split resizing moves the nearest visible seam on the chosen axis by five
+percentage points: Left/Up moves it left/up and Right/Down moves it right/down.
+Opposite arrows reverse the same seam, so they can both grow and shrink the
+focused panel. At a size limit, further presses stop at that seam. Framed views
+only resize seams visible in that view; hidden splits stay unchanged. Dragging
+the gap between panels adjusts just that seam directly; Escape restores its
+starting size. Leaving the nested compositor cancels active gestures and clears
+held input, avoiding stuck modifiers when the outer WM consumes a release.
+
+Fullscreen fills the output and preserves the layout underneath; toggling it off restores that layout.
 Focusing another window also leaves fullscreen.
 
 Dragging works in the nested compositor window. A host desktop can intercept
@@ -119,7 +133,7 @@ modifier = "Meta" # or "Ctrl+Alt" for nested testing
 
 This changes inherited keyboard shortcuts, content dragging, region selection,
 and wheel zoom together. Meta+left drag moves a panel; Meta+right drag selects a
-region. Keyboard panel movement uses Meta+H/J/K/L (left/down/up/right), or
+region. Keyboard panel swapping uses Meta+H/J/K/L (left/down/up/right), or
 Ctrl+Alt+H/J/K/L in the nested profile. Explicit `[keybindings]` entries remain
 literal and override the profile; `Meta`, `Super`, and `Logo` are aliases in
 shortcut strings. Reload with the current profile's R shortcut to apply changes.

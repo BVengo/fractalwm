@@ -105,6 +105,7 @@ impl Compositor {
     fn refresh_view(&mut self, serial: Serial) {
         self.cancel_layout_drag();
         self.cancel_region_selection();
+        self.cancel_seam_drag();
         if self.fullscreen_window.is_some() {
             self.set_fullscreen(None);
         }
@@ -129,7 +130,15 @@ impl Compositor {
         tracing::debug!(panels = self.navigation.current().len(), "View changed");
     }
 
+    /// Keyboard navigation always follows keyboard focus, even with a stationary
+    /// pointer over a different panel. Pointer gestures have their own target.
     pub(crate) fn zoom_in(&mut self, serial: Serial) {
+        if let Some(target) = self.focused_window() {
+            self.zoom_in_toward(&target, serial);
+        }
+    }
+
+    pub(crate) fn zoom_in_at_pointer(&mut self, serial: Serial) {
         let pointer_target = self.seat.get_pointer().and_then(|pointer| {
             let position = pointer.current_location();
             self.decoration_scene()
@@ -138,10 +147,15 @@ impl Compositor {
                 .find(|tile| crate::decorations::contains(tile.outer, position))
                 .map(|tile| tile.window)
         });
-        if let Some(target) = pointer_target.or_else(|| self.focused_window())
-            && let Some(selection) = self
-                .layout
-                .zoom_in_windows(self.navigation.current(), &target)
+        if let Some(target) = pointer_target {
+            self.zoom_in_toward(&target, serial);
+        }
+    }
+
+    fn zoom_in_toward(&mut self, target: &Window, serial: Serial) {
+        if let Some(selection) = self
+            .layout
+            .zoom_in_windows(self.navigation.current(), target)
         {
             self.apply_view(selection, serial);
         }

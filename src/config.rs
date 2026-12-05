@@ -241,6 +241,27 @@ impl Keybindings {
             .iter()
             .find(|(_, binding)| binding.matches(modifiers, key))
             .map(|(action, _)| *action)
+            .or_else(|| {
+                // '+' usually arrives as Shift+equal. Keep exact user bindings
+                // first, then accept the conventional zoom keys and keypad.
+                self.0.iter().find_map(|(action, binding)| {
+                    let alias = match (action, binding.key, key) {
+                        (Action::ZoomIn, Keysym::equal | Keysym::plus, Keysym::plus) => {
+                            let mut modifiers = *modifiers;
+                            if !binding.shift {
+                                modifiers.shift = false;
+                            }
+                            binding.matches(&modifiers, binding.key)
+                        }
+                        (Action::ZoomIn, Keysym::equal | Keysym::plus, Keysym::KP_Add)
+                        | (Action::ZoomOut, Keysym::minus, Keysym::KP_Subtract) => {
+                            binding.matches(modifiers, binding.key)
+                        }
+                        _ => false,
+                    };
+                    alias.then_some(*action)
+                })
+            })
     }
 }
 
@@ -637,6 +658,55 @@ mod tests {
                 .iter()
                 .all(|(_, binding)| !binding.logo)
         );
+    }
+
+    #[test]
+    fn zoom_accepts_shifted_plus_and_keypad_without_stealing_explicit_shortcuts() {
+        for (profile, base) in [
+            ("Ctrl+Alt", modifiers()),
+            (
+                "Meta",
+                ModifiersState {
+                    logo: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let config = Config::parse(&format!("[input]\nmodifier = '{profile}'")).unwrap();
+            let shifted = ModifiersState {
+                shift: true,
+                ..base
+            };
+            assert_eq!(
+                config.keybindings.action(&base, Keysym::equal),
+                Some(Action::ZoomIn)
+            );
+            assert_eq!(
+                config.keybindings.action(&shifted, Keysym::plus),
+                Some(Action::ZoomIn)
+            );
+            assert_eq!(
+                config.keybindings.action(&base, Keysym::KP_Add),
+                Some(Action::ZoomIn)
+            );
+            assert_eq!(
+                config.keybindings.action(&base, Keysym::KP_Subtract),
+                Some(Action::ZoomOut)
+            );
+            let remap = Config::parse(&format!(
+                "[input]\nmodifier = '{profile}'\n[keybindings]\nlaunch = '{profile}+Shift+plus'"
+            ))
+            .unwrap();
+            assert_eq!(
+                remap.keybindings.action(&shifted, Keysym::plus),
+                Some(Action::Launch)
+            );
+            let disabled = Config::parse(&format!(
+                "[input]\nmodifier = '{profile}'\n[keybindings]\nzoom_in = ''"
+            ))
+            .unwrap();
+            assert_eq!(disabled.keybindings.action(&shifted, Keysym::plus), None);
+        }
     }
 
     #[test]

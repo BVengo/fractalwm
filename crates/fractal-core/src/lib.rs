@@ -134,10 +134,23 @@ pub struct TabBar<T> {
     pub tabs: Vec<Tab<T>>,
 }
 
+/// A visible boundary between two split children, in layout coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitSeam {
+    /// Path into the original tree, even when a framed view collapses ancestors.
+    pub path: Vec<usize>,
+    pub rect: Rect,
+    pub bounds: Rect,
+    pub direction: SplitDirection,
+    /// First child share in basis points: 5000 is 50%, with limits 500–9500.
+    pub ratio: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutScene<T> {
     pub windows: Vec<(T, Rect)>,
     pub tab_bars: Vec<TabBar<T>>,
+    pub seams: Vec<SplitSeam>,
 }
 
 /// A tree of windows, proportional splits, and tab groups with one active child.
@@ -442,6 +455,9 @@ impl<T: Clone + PartialEq> Layout<T> {
         if !root.contains(target) || source.contains(target) {
             return false;
         }
+        if root.already_placed(path, &root.window_path(target).unwrap(), placement) {
+            return false;
+        }
         let (remaining, moved) = self.root.take().unwrap().detach(path);
         let mut root = remaining.expect("destination survives detaching source");
         root.insert_node(moved, target, placement);
@@ -449,13 +465,96 @@ impl<T: Clone + PartialEq> Layout<T> {
         true
     }
 
-    /// Grow the target toward a neighboring split by `delta` percentage points.
-    /// Negative values shrink it. Uses the nearest boundary in that direction;
-    /// proportions are clamped to 5–95% and survive output resizing.
+    /// Move the nearest split boundary on the direction's axis. Left/up reduce
+    /// its first child's proportion; right/down increase it. Opposite directions
+    /// always address the same boundary, including when it reaches a limit.
+    /// `delta` uses percentage points; internal precision is one basis point.
     pub fn resize(&mut self, target: &T, direction: FocusDirection, delta: i32) -> bool {
-        self.root.as_mut().is_some_and(|root| {
-            root.visible_contains(target) && root.resize(target, direction, delta)
-        })
+        self.resize_in_view(target, &[], direction, delta)
+    }
+
+    /// Resize only boundaries visible in the selected frame. A split collapsed
+    /// by framing cannot consume a resize or change a hidden panel's proportions.
+    pub fn resize_in_view(
+        &mut self,
+        target: &T,
+        selection: &[T],
+        direction: FocusDirection,
+        delta: i32,
+    ) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let path = if let Some((view, paths)) = (!selection.is_empty())
+            .then(|| root.filtered_view(selection))
+            .flatten()
+        {
+            let Some(path) = view.resize_boundary_path(target, direction) else {
+                return false;
+            };
+            let Some((_, original)) = paths.iter().rev().find(|(view, _)| *view == path) else {
+                return false;
+            };
+            original.clone()
+        } else {
+            let Some(path) = root.resize_boundary_path(target, direction) else {
+                return false;
+            };
+            path
+        };
+        let Some(Node::Split { ratio, .. }) =
+            self.root.as_mut().and_then(|root| root.at_mut(&path))
+        else {
+            return false;
+        };
+        let delta = delta.saturating_mul(100);
+        let next = match direction {
+            FocusDirection::Left | FocusDirection::Up => ratio.saturating_sub(delta),
+            FocusDirection::Right | FocusDirection::Down => ratio.saturating_add(delta),
+        }
+        .clamp(500, 9500);
+        let changed = next != *ratio;
+        *ratio = next;
+        changed
+    }
+
+    /// Swap visible leaf contents without changing split proportions, nesting,
+    /// or tab selections. Keyboard moves can therefore be reversed exactly.
+    pub fn swap_windows(&mut self, source: &T, target: &T) -> bool {
+        let Some(root) = &mut self.root else {
+            return false;
+        };
+        if source == target || !root.visible_contains(source) || !root.visible_contains(target) {
+            return false;
+        }
+        let source_path = root.window_path(source).unwrap();
+        let target_path = root.window_path(target).unwrap();
+        *root.at_mut(&source_path).unwrap() = Node::Window(target.clone());
+        *root.at_mut(&target_path).unwrap() = Node::Window(source.clone());
+        true
+    }
+
+    /// Set an exact split in basis points (5000 = 50%), clamped to 500–9500.
+    /// Invalid paths and unchanged values are harmless. Paths refer to the
+    /// source tree rather than a pruned view; precision supports smooth dragging.
+    pub fn set_split_ratio(&mut self, path: &[usize], value: i32) -> bool {
+        let Some(Node::Split { ratio, .. }) = self.root.as_mut().and_then(|root| root.at_mut(path))
+        else {
+            return false;
+        };
+        let next = value.clamp(500, 9500);
+        let changed = *ratio != next;
+        *ratio = next;
+        changed
+    }
+
+    /// All leaves in an exact subtree, including inactive tabs.
+    pub fn windows_at(&self, path: &[usize]) -> Vec<T> {
+        let mut windows = Vec::new();
+        if let Some(node) = self.root.as_ref().and_then(|root| root.at(path)) {
+            node.collect_windows(&mut windows);
+        }
+        windows
     }
 
     /// Arrange visible windows and graphical tab bars. A tab bar gives up height
@@ -471,6 +570,7 @@ impl<T: Clone + PartialEq> Layout<T> {
         let mut scene = LayoutScene {
             windows: Vec::new(),
             tab_bars: Vec::new(),
+            seams: Vec::new(),
         };
         let Some(root) = &self.root else {
             return scene;
@@ -491,8 +591,7 @@ impl<T: Clone + PartialEq> Layout<T> {
             },
             gap.max(0),
             tab_height.max(0),
-            &mut scene.windows,
-            &mut scene.tab_bars,
+            &mut scene,
             &mut Vec::new(),
         );
         scene
@@ -521,6 +620,11 @@ impl<T: Clone + PartialEq> Layout<T> {
         };
         let view = Self { root: Some(root) };
         let mut scene = view.rectangles_with_tabs(width, height, margin, gap, tab_height);
+        for seam in &mut scene.seams {
+            if let Some((_, original)) = paths.iter().rev().find(|(path, _)| *path == seam.path) {
+                seam.path.clone_from(original);
+            }
+        }
         for bar in &mut scene.tab_bars {
             for tab in &mut bar.tabs {
                 if let Some((_, original)) = paths.iter().find(|(path, _)| *path == tab.path) {
@@ -626,6 +730,15 @@ impl<T: Clone + PartialEq> Layout<T> {
         if !selection.is_empty() && remaining_selection.is_empty() {
             return false;
         }
+        let destination_before_detach =
+            if selection.is_empty() && path.len() == 1 && matches!(root, Node::Split { .. }) {
+                vec![1 - path[0]]
+            } else {
+                root.selection_path(&remaining_selection)
+            };
+        if root.already_placed(path, &destination_before_detach, placement) {
+            return false;
+        }
         let (remaining, moved) = self.root.take().unwrap().detach(path);
         let mut root = remaining.expect("non-root detach leaves a sibling");
         let destination = root.selection_path(&remaining_selection);
@@ -699,34 +812,8 @@ impl<T: Clone + PartialEq> Layout<T> {
         margin: i32,
         gap: i32,
     ) -> Vec<(T, Rect)> {
-        let mut rectangles = Vec::new();
-        let Some(root) = &self.root else {
-            return rectangles;
-        };
-
-        let width = width.max(0);
-        let height = height.max(0);
-        let (minimum_width, minimum_height) = root.minimum_size();
-        let horizontal_margin = width.saturating_sub(minimum_width).max(0) / 2;
-        let vertical_margin = height.saturating_sub(minimum_height).max(0) / 2;
-        let margin = margin.max(0).min(horizontal_margin).min(vertical_margin);
-        let bounds = Rect {
-            x: margin,
-            y: margin,
-            width: width - 2 * margin,
-            height: height - 2 * margin,
-        };
-
-        root.arrange(
-            bounds,
-            gap.max(0),
-            0,
-            &mut rectangles,
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
-
-        rectangles
+        self.rectangles_with_tabs(width, height, margin, gap, 0)
+            .windows
     }
 }
 
@@ -966,7 +1053,7 @@ impl<T: Clone + PartialEq> Node<T> {
         };
         Self::Split {
             direction,
-            ratio: 50,
+            ratio: 5000,
             first: Box::new(first),
             second: Box::new(second),
         }
@@ -1072,44 +1159,66 @@ impl<T: Clone + PartialEq> Node<T> {
         };
     }
 
-    fn resize(&mut self, target: &T, direction: FocusDirection, delta: i32) -> bool {
+    fn already_placed(
+        &self,
+        source: &[usize],
+        destination: &[usize],
+        placement: DropPlacement,
+    ) -> bool {
+        let Some((&index, parent_path)) = source.split_last() else {
+            return false;
+        };
+        let Some(Self::Split { direction, .. }) = self.at(parent_path) else {
+            return false;
+        };
+        let same_side = matches!(
+            (direction, index, placement),
+            (SplitDirection::Right, 0, DropPlacement::Left)
+                | (SplitDirection::Right, 1, DropPlacement::Right)
+                | (SplitDirection::Below, 0, DropPlacement::Above)
+                | (SplitDirection::Below, 1, DropPlacement::Below)
+        );
+        same_side
+            && destination.len() == source.len()
+            && destination[..parent_path.len()] == *parent_path
+            && destination[parent_path.len()] == 1 - index
+    }
+
+    fn resize_boundary_path(&self, target: &T, direction: FocusDirection) -> Option<Vec<usize>> {
+        if !self.visible_contains(target) {
+            return None;
+        }
         match self {
-            Self::Window(_) => false,
-            Self::Tabs { children, active } => children[*active].resize(target, direction, delta),
+            Self::Window(_) => None,
+            Self::Tabs { children, active } => children[*active]
+                .resize_boundary_path(target, direction)
+                .map(|mut path| {
+                    path.insert(0, *active);
+                    path
+                }),
             Self::Split {
-                direction: split_direction,
-                ratio,
+                direction: split,
                 first,
                 second,
+                ..
             } => {
-                let in_first = first.contains(target);
-                let child = if in_first {
-                    &mut **first
-                } else {
-                    &mut **second
-                };
-                if child.resize(target, direction, delta) {
-                    return true;
+                let index = usize::from(!first.visible_contains(target));
+                let child = if index == 0 { first } else { second };
+                if let Some(mut path) = child.resize_boundary_path(target, direction) {
+                    path.insert(0, index);
+                    return Some(path);
                 }
-                let facing = matches!(
-                    (*split_direction, direction, in_first),
-                    (SplitDirection::Right, FocusDirection::Right, true)
-                        | (SplitDirection::Right, FocusDirection::Left, false)
-                        | (SplitDirection::Below, FocusDirection::Down, true)
-                        | (SplitDirection::Below, FocusDirection::Up, false)
+                let same_axis = matches!(
+                    (split, direction),
+                    (
+                        SplitDirection::Right,
+                        FocusDirection::Left | FocusDirection::Right
+                    ) | (
+                        SplitDirection::Below,
+                        FocusDirection::Up | FocusDirection::Down
+                    )
                 );
-                if !facing {
-                    return false;
-                }
-                let next = if in_first {
-                    ratio.saturating_add(delta)
-                } else {
-                    ratio.saturating_sub(delta)
-                }
-                .clamp(5, 95);
-                *ratio = next;
-                // An existing boundary at its limit still prevents resizing an ancestor.
-                true
+                same_axis.then(Vec::new)
             }
         }
     }
@@ -1211,7 +1320,7 @@ impl<T: Clone + PartialEq> Node<T> {
             Self::Window(existing) => {
                 *self = Self::Split {
                     direction,
-                    ratio: 50,
+                    ratio: 5000,
                     first: Box::new(Self::Window(existing.clone())),
                     second: Box::new(Self::Window(window)),
                 };
@@ -1319,8 +1428,7 @@ impl<T: Clone + PartialEq> Node<T> {
         bounds: Rect,
         gap: i32,
         tab_height: i32,
-        rectangles: &mut Vec<(T, Rect)>,
-        bars: &mut Vec<TabBar<T>>,
+        scene: &mut LayoutScene<T>,
         path: &mut Vec<usize>,
     ) {
         if let Self::Tabs { children, active } = self {
@@ -1356,7 +1464,7 @@ impl<T: Clone + PartialEq> Node<T> {
                         }
                     })
                     .collect();
-                bars.push(TabBar { bounds, rect, tabs });
+                scene.tab_bars.push(TabBar { bounds, rect, tabs });
             }
             path.push(*active);
             children[*active].arrange(
@@ -1367,8 +1475,7 @@ impl<T: Clone + PartialEq> Node<T> {
                 },
                 gap,
                 tab_height,
-                rectangles,
-                bars,
+                scene,
                 path,
             );
             path.pop();
@@ -1382,17 +1489,36 @@ impl<T: Clone + PartialEq> Node<T> {
         } = self
         else {
             if let Self::Window(window) = self {
-                rectangles.push((window.clone(), bounds));
+                scene.windows.push((window.clone(), bounds));
             }
             return;
         };
         let (first_bounds, second_bounds) =
             self.split_bounds(bounds, gap, *direction, *ratio, first, second);
+        let rect = match direction {
+            SplitDirection::Right => Rect {
+                x: first_bounds.x + first_bounds.width,
+                width: second_bounds.x - first_bounds.x - first_bounds.width,
+                ..bounds
+            },
+            SplitDirection::Below => Rect {
+                y: first_bounds.y + first_bounds.height,
+                height: second_bounds.y - first_bounds.y - first_bounds.height,
+                ..bounds
+            },
+        };
+        scene.seams.push(SplitSeam {
+            path: path.clone(),
+            rect,
+            bounds,
+            direction: *direction,
+            ratio: *ratio,
+        });
         path.push(0);
-        first.arrange(first_bounds, gap, tab_height, rectangles, bars, path);
+        first.arrange(first_bounds, gap, tab_height, scene, path);
         path.pop();
         path.push(1);
-        second.arrange(second_bounds, gap, tab_height, rectangles, bars, path);
+        second.arrange(second_bounds, gap, tab_height, scene, path);
         path.pop();
     }
 
@@ -1414,7 +1540,7 @@ impl<T: Clone + PartialEq> Node<T> {
         let minimum_length = first_minimum.saturating_add(second_minimum);
         let gap = gap.min(length.saturating_sub(minimum_length).max(0));
         let available = length - gap;
-        let desired = (i64::from(available) * i64::from(ratio) / 100) as i32;
+        let desired = (i64::from(available) * i64::from(ratio) / 10_000) as i32;
         let first_length = if available >= minimum_length {
             desired.clamp(first_minimum, available - second_minimum)
         } else {
@@ -1870,7 +1996,7 @@ mod tests {
                     for direction in [SplitDirection::Right, SplitDirection::Below] {
                         trees.push(Node::Split {
                             direction,
-                            ratio: 50,
+                            ratio: 5000,
                             first: Box::new(first.clone()),
                             second: Box::new(second.clone()),
                         });
@@ -1896,7 +2022,7 @@ mod tests {
                 second,
                 ..
             } => {
-                assert!((5..=95).contains(ratio));
+                assert!((500..=9500).contains(ratio));
                 assert_tree_invariants(first);
                 assert_tree_invariants(second);
             }
@@ -2063,7 +2189,10 @@ mod tests {
             ] {
                 for source in 1..=4 {
                     let mut moved = layout.clone();
-                    assert!(moved.dock_window(&source, &[], placement));
+                    let before = format!("{:?}", moved.root);
+                    if !moved.dock_window(&source, &[], placement) {
+                        assert_eq!(format!("{:?}", moved.root), before);
+                    }
                     assert_layout_invariants(&moved);
                     let mut moved = layout.clone();
                     if moved.dock_window(&source, &[1, 3], placement) {
@@ -2317,7 +2446,195 @@ mod tests {
     }
 
     #[test]
-    fn proportions_resize_nearest_facing_boundary_and_survive_removal() {
+    fn opposite_resize_directions_reverse_the_same_seam_and_limits_do_not_jump() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Right);
+        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
+        assert!(layout.resize(&3, FocusDirection::Right, 45));
+        assert!(!layout.resize(&3, FocusDirection::Right, 5));
+        assert!(!layout.resize(&3, FocusDirection::Right, 0));
+        let seams = layout.rectangles_with_tabs(1000, 800, 8, 16, 24).seams;
+        assert_eq!(
+            seams.iter().map(|seam| seam.ratio).collect::<Vec<_>>(),
+            [5000, 9500]
+        );
+        assert!(layout.resize(&3, FocusDirection::Left, 45));
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        assert!(!layout.resize(&3, FocusDirection::Up, 5));
+        assert!(!layout.resize(&99, FocusDirection::Left, 5));
+        // The other child addresses the identical seam, not a different facing ancestor.
+        assert!(layout.resize(&2, FocusDirection::Left, 5));
+        assert!(layout.resize(&3, FocusDirection::Right, 5));
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+    }
+
+    #[test]
+    fn framed_resize_ignores_collapsed_splits_and_single_panels() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Right);
+        assert!(layout.resize_in_view(&3, &[1, 3], FocusDirection::Left, 5));
+        let seams = layout.rectangles_with_tabs(1000, 800, 0, 16, 24).seams;
+        assert_eq!(
+            seams.iter().map(|seam| seam.ratio).collect::<Vec<_>>(),
+            [4500, 5000]
+        );
+        let before = layout.rectangles_with_tabs(1000, 800, 0, 16, 24);
+        assert!(!layout.resize_in_view(&3, &[3], FocusDirection::Left, 5));
+        assert!(!layout.resize_in_view(&2, &[1, 3], FocusDirection::Left, 5));
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 0, 16, 24), before);
+        assert!(layout.resize_in_view(&3, &[1, 3], FocusDirection::Right, 5));
+        assert_eq!(
+            layout.rectangles_with_tabs(1000, 800, 0, 16, 24).seams[0].ratio,
+            5000
+        );
+    }
+
+    #[test]
+    fn keyboard_swaps_keep_slot_sizes_and_reverse_exactly() {
+        let mut layout = nested_layout();
+        layout.set_split_ratio(&[], 3500);
+        layout.set_split_ratio(&[1], 7000);
+        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
+        assert!(layout.swap_windows(&1, &2));
+        let after = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
+        assert_eq!(after.seams, before.seams);
+        assert_eq!(
+            after
+                .windows
+                .iter()
+                .find(|(window, _)| *window == 2)
+                .unwrap()
+                .1,
+            before.windows[0].1
+        );
+        assert_eq!(
+            after
+                .windows
+                .iter()
+                .find(|(window, _)| *window == 1)
+                .unwrap()
+                .1,
+            before.windows[1].1
+        );
+        assert!(layout.swap_windows(&1, &2));
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        layout.insert_tab(4, Some(&2));
+        let before = format!("{:?}", layout.root);
+        assert!(!layout.swap_windows(&1, &2));
+        assert!(!layout.swap_windows(&1, &99));
+        assert!(!layout.swap_windows(&1, &1));
+        assert_eq!(format!("{:?}", layout.root), before);
+    }
+
+    #[test]
+    fn exhaustive_view_seams_map_to_real_splits_and_resize_reversibly() {
+        for root in small_trees(1, 4) {
+            let layout = Layout { root: Some(root) };
+            for mask in 0u8..16 {
+                let selection: Vec<_> = (1..=4)
+                    .filter(|window| mask & (1 << (window - 1)) != 0)
+                    .collect();
+                let scene = layout.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11);
+                for seam in &scene.seams {
+                    assert!(matches!(layout.root.as_ref().unwrap().at(&seam.path),
+                        Some(Node::Split { ratio, direction, .. }) if *ratio == seam.ratio && *direction == seam.direction));
+                    assert!(seam.rect.x >= seam.bounds.x && seam.rect.y >= seam.bounds.y);
+                    assert!(seam.rect.x + seam.rect.width <= seam.bounds.x + seam.bounds.width);
+                    assert!(seam.rect.y + seam.rect.height <= seam.bounds.y + seam.bounds.height);
+                    let mut changed = layout.clone();
+                    assert!(changed.set_split_ratio(&seam.path, 5500));
+                    let updated =
+                        changed.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11);
+                    assert_eq!(
+                        updated
+                            .seams
+                            .iter()
+                            .filter(|entry| entry.path == seam.path)
+                            .map(|entry| entry.ratio)
+                            .collect::<Vec<_>>(),
+                        [5500]
+                    );
+                    assert!(changed.set_split_ratio(&seam.path, 5000));
+                    assert_eq!(
+                        changed.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11),
+                        scene
+                    );
+                }
+                for (target, _) in &scene.windows {
+                    for (minus, plus) in [
+                        (FocusDirection::Left, FocusDirection::Right),
+                        (FocusDirection::Up, FocusDirection::Down),
+                    ] {
+                        let mut changed = layout.clone();
+                        let resized = changed.resize_in_view(target, &selection, minus, 5);
+                        assert_eq!(changed.resize_in_view(target, &selection, plus, 5), resized);
+                        assert_eq!(
+                            changed.rectangles_with_tabs_in_view(&selection, 101, 79, 3, 7, 11),
+                            scene
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_panel_back_into_its_existing_side_preserves_its_size() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        assert!(layout.set_split_ratio(&[], 7300));
+        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
+        assert!(!layout.move_window(&1, &2, DropPlacement::Left));
+        assert!(!layout.move_window(&2, &1, DropPlacement::Right));
+        assert!(!layout.dock_window(&1, &[], DropPlacement::Left));
+        assert!(!layout.dock_window(&2, &[], DropPlacement::Right));
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        layout.insert(3, Some(&2), SplitDirection::Right);
+        assert!(layout.set_split_ratio(&[1], 3700));
+        let before = layout.rectangles_with_tabs(1000, 800, 8, 16, 24);
+        assert!(!layout.move_window(&2, &3, DropPlacement::Left));
+        assert!(!layout.dock_window(&2, &[2, 3], DropPlacement::Left));
+        assert_eq!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        // A target inside a larger sibling group is a genuine reparent, not a no-op.
+        assert!(layout.move_window(&1, &2, DropPlacement::Left));
+        assert_ne!(layout.rectangles_with_tabs(1000, 800, 8, 16, 24), before);
+        let mut tabs = Layout::default();
+        tabs.insert_tab(1, None);
+        tabs.insert_tab(2, Some(&1));
+        tabs.insert_tab(3, Some(&1));
+        assert!(tabs.dock_tab_at(&[2], &[], DropPlacement::Left));
+        assert_eq!(tabs.windows().len(), 3);
+    }
+
+    #[test]
+    fn pointer_resize_precision_is_finer_than_whole_percent_steps() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        let mut previous = layout.rectangles(1920, 1080, 0)[0].1.width;
+        for ratio in (5010..=5100).step_by(10) {
+            assert!(layout.set_split_ratio(&[], ratio));
+            let width = layout.rectangles(1920, 1080, 0)[0].1.width;
+            assert!((1..=2).contains(&(width - previous)));
+            previous = width;
+        }
+        assert!(!layout.set_split_ratio(&[99], 6000));
+        assert!(!layout.set_split_ratio(&[0], 6000));
+        assert!(layout.set_split_ratio(&[], i32::MAX));
+        assert_eq!(
+            layout.rectangles_with_tabs(1920, 1080, 0, 0, 24).seams[0].ratio,
+            9500
+        );
+        assert!(!layout.set_split_ratio(&[], 10_000));
+    }
+
+    #[test]
+    fn proportions_resize_nearest_axis_boundary_and_survive_removal() {
         let mut layout = nested_layout();
         assert!(layout.resize(&2, FocusDirection::Down, 10));
         let rectangles = layout.rectangles(1000, 1000, 0);
@@ -2326,7 +2643,9 @@ mod tests {
         let rectangles = layout.rectangles(1000, 1000, 0);
         assert_eq!(rectangles[0].1.width, 350);
         assert_eq!(rectangles[1].1.width, 650);
-        assert!(!layout.resize(&2, FocusDirection::Up, 5));
+        assert!(layout.resize(&2, FocusDirection::Up, 5));
+        assert_eq!(layout.rectangles(1000, 1000, 0)[1].1.height, 550);
+        assert!(layout.resize(&2, FocusDirection::Down, 5));
         assert!(!layout.resize(&99, FocusDirection::Down, 5));
         layout.remove(&3);
         let rectangles = layout.rectangles(2000, 1000, 0);

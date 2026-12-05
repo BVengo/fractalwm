@@ -58,21 +58,23 @@ tab_active_text = [0.95, 0.97, 1.0, 1.0]
 # tab_previous = "Meta+Page_Up"
 # reload_config = "Meta+R"
 
-# Grow toward the nearest split boundary in five percentage point steps.
+# Move the nearest visible seam on the chosen axis in five percentage point steps.
+# Opposite arrows reverse that seam: both growing and shrinking are available.
 # resize_left = "Meta+Shift+Left"
 # resize_right = "Meta+Shift+Right"
 # resize_up = "Meta+Shift+Up"
 # resize_down = "Meta+Shift+Down"
 # fullscreen = "Meta+F"
 
-# Hierarchical views preserve the layout; Home frames just the focused panel.
+# Keyboard zoom follows focus; wheel zoom follows the pointer.
+# Plus (Shift+=) and keypad +/- also work; Home frames just the focused panel.
 # zoom_in = "Meta+equal"
 # zoom_out = "Meta+minus"
 # zoom_reset = "Meta+space"
 # frame_focused = "Meta+Home"
 # view_back = "Meta+bracketleft"
 # view_forward = "Meta+bracketright"
-# Move beside a visible neighbor; no wrapping at the view edges.
+# Swap panels in existing slots; split proportions stay fixed; no edge wrapping.
 # move_left = "Meta+H"
 # move_right = "Meta+L"
 # move_up = "Meta+K"

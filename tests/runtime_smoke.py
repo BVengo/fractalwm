@@ -4,6 +4,7 @@
 import argparse
 import ctypes
 import ctypes.util
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -94,6 +95,42 @@ def close_window(window):
             raise RuntimeError("Could not send WM_DELETE_WINDOW")
         x11.XFlush(display)
     finally:
+        x11.XCloseDisplay(display)
+
+
+@contextmanager
+def foreign_focus_window():
+    """Provide a private X11 focus target without adding a desktop dependency."""
+    library = ctypes.util.find_library("X11")
+    if not library:
+        raise RuntimeError("libX11 is required for the focus-loss check")
+    x11 = ctypes.CDLL(library)
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                      ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+    x11.XCreateSimpleWindow.restype = ctypes.c_ulong
+    for function in [x11.XMapWindow, x11.XDestroyWindow]:
+        function.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("Could not open the isolated X display")
+    window = None
+    try:
+        window = x11.XCreateSimpleWindow(display, x11.XDefaultRootWindow(display),
+                                        0, 0, 1, 1, 0, 0, 0)
+        x11.XMapWindow(display, window)
+        x11.XSync(display, False)
+        yield str(window)
+    finally:
+        if window:
+            x11.XDestroyWindow(display, window)
+            x11.XSync(display, False)
         x11.XCloseDisplay(display)
 
 
@@ -204,8 +241,28 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             half_width = (width - 2 * margin - gap) // 2 - 2 * border
             wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
                        "new window uses configured horizontal placement")
-            # Camera framing changes client geometry without editing the tree.
+            # Keyboard zoom follows focus even when the pointer rests elsewhere.
+            # Test the physical shifted + key and keypad keys as well as bare =.
+            split_sizes = (client_size(0), client_size(1))
             full_tile = (width - 2 * margin - 2 * border, client_size(1)[1])
+            mouse(width // 4, height // 2)
+            unfocused_enters = enters(0)
+            zoom_keys = [("ctrl+alt+equal", "ctrl+alt+minus"),
+                         ("ctrl+alt+shift+equal", "ctrl+alt+minus")]
+            # X11 consumes Ctrl+Alt+KP_Add/Subtract for display mode switching.
+            # Exercise physical keypad keys with Meta; unit tests cover both profiles.
+            if gesture_keys == ("super",):
+                zoom_keys.append(("ctrl+alt+KP_Add", "ctrl+alt+KP_Subtract"))
+            for zoom_in_key, zoom_out_key in zoom_keys:
+                key(zoom_in_key)
+                wait_until(lambda: client_size(1) == full_tile,
+                           f"{zoom_in_key} frames focused panel instead of hovered panel")
+                if enters(0) != unfocused_enters:
+                    raise RuntimeError("Keyboard zoom moved focus to the panel under the pointer")
+                key(zoom_out_key)
+                wait_until(lambda: (client_size(0), client_size(1)) == split_sizes,
+                           f"{zoom_out_key} restores both panel sizes")
+            # Camera framing changes client geometry without editing the tree.
             key("ctrl+alt+Home")
             wait_until(lambda: client_size(1) == full_tile, "frame focused panel")
             capture("framed-panel")
@@ -308,6 +365,80 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             grown_size = wait_until(lambda: client_size(1) if client_size(1)
                                     and client_size(1)[0] > original_size[0] else None,
                                     "split proportion increased")
+            key("ctrl+alt+shift+Left")
+            wait_until(lambda: client_size(1) == original_size,
+                       "opposite resize reverses the same split boundary")
+            key("ctrl+alt+shift+Left")
+            wait_until(lambda: client_size(1) and client_size(1)[0] < original_size[0],
+                       "focused panel can shrink below its original width")
+            key("ctrl+alt+shift+Right")
+            wait_until(lambda: client_size(1) == original_size, "shrink resize reverses exactly")
+            key("ctrl+alt+shift+Right")
+            wait_until(lambda: client_size(1) == grown_size, "restore unequal split proportions")
+            narrow_size = wait_until(lambda: client_size(2) if client_size(2)
+                                     and client_size(2)[0] < original_size[0] else None,
+                                     "sibling acknowledges unequal slot size")
+            lost_focus = focus_count(1, False)
+            key("ctrl+alt+l")
+            wait_until(lambda: client_size(1) == narrow_size and client_size(2) == grown_size,
+                       "keyboard move swaps unequal slots without resetting proportions")
+            key("ctrl+alt+h")
+            wait_until(lambda: client_size(1) == grown_size and client_size(2) == narrow_size,
+                       "inverse keyboard move restores exact panel geometry")
+            if focus_count(1, False) != lost_focus:
+                raise RuntimeError("Keyboard movement lost focus on the moved panel")
+            # A plain gap drag resizes the existing seam, with Escape rolling it back.
+            seam_x = margin + grown_size[0] + 2 * border + gap // 2
+            mouse(seam_x, height // 2)
+            run("xdotool", "mousedown", "1")
+            mouse(seam_x + 35, height // 2)
+            wait_until(lambda: client_size(1) and client_size(1)[0] > grown_size[0],
+                       "gap drag resizes adjacent panels live")
+            key("Escape")
+            run("xdotool", "mouseup", "1")
+            wait_until(lambda: client_size(1) == grown_size and client_size(2) == narrow_size,
+                       "Escape restores exact proportions after seam drag")
+            # A host WM may steal focus while a gesture/modifier is held. Release
+            # outside FractalWM, then verify rollback and ordinary input recovery.
+            with foreign_focus_window() as foreign:
+                mouse(seam_x, height // 2)
+                run("xdotool", "mousedown", "1")
+                mouse(seam_x + 35, height // 2)
+                wait_until(lambda: client_size(1) and client_size(1)[0] > grown_size[0],
+                           "seam resize before host focus loss")
+                hold_modifiers(True)
+                run("xdotool", "windowfocus", "--sync", foreign)
+                time.sleep(0.15)
+                run("xdotool", "mouseup", "1")
+                hold_modifiers(False)
+                run("xdotool", "windowfocus", "--sync", window)
+                wait_until(lambda: client_size(1) == grown_size and client_size(2) == narrow_size,
+                           "host focus loss cancels seam resize exactly")
+            presses = (directory / "client-1.log").read_text().count("state: Pressed, button: Left")
+            mouse(width // 4, height // 2)
+            run("xdotool", "click", "1")
+            wait_until(lambda: (directory / "client-1.log").read_text().count(
+                       "state: Pressed, button: Left") > presses,
+                       "ordinary client click after host focus loss clears held modifiers")
+            drag((seam_x, height // 2), (seam_x + 25, height // 2), snapshot="seam-resize")
+            grown_size = wait_until(lambda: client_size(1) if client_size(1)
+                                    and client_size(1)[0] > grown_size[0] else None,
+                                    "released seam drag preserves new size")
+            narrow_size = wait_until(lambda: client_size(2) if client_size(2)
+                                     and client_size(2)[0] < narrow_size[0] else None,
+                                     "seam drag redistributes space to adjacent panel")
+            # Resizing a single-panel frame must not change invisible split boundaries.
+            key("ctrl+alt+Home")
+            framed_size = wait_until(lambda: client_size(1) if client_size(1)
+                                     and client_size(1)[0] == full_tile[0] else None,
+                                     "frame panel before invisible-boundary resize check")
+            for resize_key in ["Left", "Right", "Up", "Down"]:
+                key(f"ctrl+alt+shift+{resize_key}")
+                if client_size(1) != framed_size:
+                    raise RuntimeError("Resizing a single-panel frame changed visible geometry")
+            key("ctrl+alt+space")
+            wait_until(lambda: client_size(1) == grown_size and client_size(2) == narrow_size,
+                       "framed resize leaves hidden tree proportions unchanged")
             # The selected split group fills the output without its outer tab strip.
             # Stepping out again restores the complete tab hierarchy and proportions.
             key("ctrl+alt+Home")
@@ -520,7 +651,11 @@ def main():
                              "ctrl+alt+Return", directory / "meta", arguments.screenshots))
         print(json.dumps({"result": "passed", "scenarios": results, "checks": [
             "horizontal and vertical configured new-window placement", "drag-created tabs and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
-            "split proportion resizing", "fullscreen and layout restoration",
+            "reversible split resizing and shrinking", "unequal-slot keyboard move geometry and focus preservation",
+            "framed resize excludes hidden boundaries", "live seam resizing and Escape rollback",
+            "host focus-loss gesture rollback and modifier recovery",
+            "fullscreen and layout restoration",
+            "focus-directed keyboard zoom and shifted/keypad +/- aliases",
             "hierarchical zoom, focused framing, and view history", "rectangle framing and cancellation",
             "pointer-directed wheel zoom", "keyboard panel movement", "whole-view output-edge docking",
             "multi-panel rectangle framing and nested group zoom",

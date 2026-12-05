@@ -400,6 +400,15 @@ impl DecorationRenderer {
             choices.append(&mut solids);
             solids = choices;
         }
+        if let Some(rect) = state.seam_preview() {
+            let mut color = appearance.border_active;
+            color[3] = if state.seam_drag.is_some() {
+                0.65
+            } else {
+                0.35
+            };
+            solids.insert(0, (rect, color));
+        }
         if let Some(rect) = state.selection_preview() {
             let mut color = appearance.border_active;
             color[3] = 0.2;

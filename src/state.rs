@@ -47,6 +47,7 @@ pub struct Compositor {
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
     pub(crate) intercepted_keys: Vec<Keycode>,
     pub(crate) pointer_drag: Option<crate::interaction::PointerDrag>,
+    pub(crate) seam_drag: Option<crate::interaction::SeamDrag>,
     pub(crate) intercepted_buttons: Vec<u32>,
     pub(crate) held_buttons: Vec<u32>,
     launcher: Launcher,
@@ -118,6 +119,7 @@ impl Compositor {
             text: std::cell::RefCell::new(crate::text::TextRenderer::new()?),
             intercepted_keys: Vec::new(),
             pointer_drag: None,
+            seam_drag: None,
             intercepted_buttons: Vec::new(),
             held_buttons: Vec::new(),
             launcher: Launcher::new(command),
@@ -226,7 +228,10 @@ impl Compositor {
         // Layout changes can replace the surface beneath a stationary pointer.
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
-            let under = if self.pointer_drag.is_some() || self.region_selection.is_some() {
+            let under = if self.pointer_drag.is_some()
+                || self.region_selection.is_some()
+                || self.seam_drag.is_some()
+            {
                 None
             } else {
                 self.surface_under(location)
@@ -251,6 +256,9 @@ impl Compositor {
     pub(crate) fn reload_config(&mut self, serial: Serial) {
         match self.config.reload() {
             Ok(config) => {
+                self.cancel_seam_drag();
+                self.cancel_region_selection();
+                self.cancel_layout_drag();
                 let focused = self.focused_window();
                 self.config = config;
                 self.arrange();
@@ -301,6 +309,7 @@ impl Compositor {
     pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
         self.cancel_layout_drag();
         self.cancel_region_selection();
+        self.cancel_seam_drag();
         let focused_window = self.focused_window();
         let window = Window::new_wayland_window(surface);
 
@@ -325,6 +334,7 @@ impl Compositor {
     }
 
     pub(crate) fn cycle_tab(&mut self, backwards: bool, serial: Serial) {
+        self.cancel_seam_drag();
         let Some(focused) = self.focused_window() else {
             return;
         };
@@ -351,6 +361,7 @@ impl Compositor {
     pub(crate) fn remove_window(&mut self, surface: &ToplevelSurface) {
         self.cancel_layout_drag();
         self.cancel_region_selection();
+        self.cancel_seam_drag();
         let window = self
             .layout
             .windows()
@@ -371,6 +382,7 @@ impl Compositor {
     pub(crate) fn set_fullscreen(&mut self, window: Option<Window>) {
         self.cancel_layout_drag();
         self.cancel_region_selection();
+        self.cancel_seam_drag();
         if self.fullscreen_window == window {
             return;
         }
@@ -447,7 +459,10 @@ impl Compositor {
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if self.pointer_drag.is_some() || self.region_selection.is_some() {
+        if self.pointer_drag.is_some()
+            || self.region_selection.is_some()
+            || self.seam_drag.is_some()
+        {
             return None;
         }
         let scene = self.decoration_scene();

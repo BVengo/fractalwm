@@ -1,5 +1,5 @@
 //! Compositor-owned gestures and validated client titlebar move requests.
-use fractal_core::{DropPlacement, FocusDirection, Layout, Rect};
+use fractal_core::{DropPlacement, FocusDirection, Layout, Rect, SplitDirection, SplitSeam};
 use smithay::{
     backend::input::ButtonState,
     desktop::Window,
@@ -21,6 +21,12 @@ pub(crate) struct PointerDrag {
     forwarded_press: bool,
 }
 
+pub(crate) struct SeamDrag {
+    seam: SplitSeam,
+    origin: Point<f64, Logical>,
+    cancelled: bool,
+}
+
 /// Feedback describes the exact action the release will perform.
 pub(crate) struct DropPreview {
     pub rect: Rect,
@@ -40,8 +46,8 @@ enum DropAction<T> {
 }
 
 impl Compositor {
-    /// Move the focused panel beside its geometric neighbour without changing
-    /// keyboard focus. The edge of the visible layout stops keyboard movement.
+    /// Exchange panels in existing slots without changing split proportions.
+    /// The edge of the visible layout stops keyboard movement.
     pub(crate) fn move_focused(&mut self, direction: FocusDirection, serial: Serial) {
         self.cancel_layout_drag();
         if self.fullscreen_window.is_some() {
@@ -67,10 +73,140 @@ impl Compositor {
             self.set_fullscreen(None);
         }
         if let Some(window) = self.focused_window()
-            && self.layout.resize(&window, direction, 5)
+            && self
+                .layout
+                .resize_in_view(&window, self.navigation.current(), direction, 5)
         {
             self.arrange();
         }
+    }
+
+    fn visible_seams(&self) -> Vec<SplitSeam> {
+        let Some(geometry) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|output| self.space.output_geometry(output))
+        else {
+            return Vec::new();
+        };
+        let appearance = &self.config.appearance;
+        let mut seams = self
+            .layout
+            .rectangles_with_tabs_in_view(
+                self.navigation.current(),
+                geometry.size.w,
+                geometry.size.h,
+                appearance.margin,
+                appearance.gap,
+                appearance.tab_height,
+            )
+            .seams;
+        for seam in &mut seams {
+            seam.rect.x += geometry.loc.x;
+            seam.rect.y += geometry.loc.y;
+            seam.bounds.x += geometry.loc.x;
+            seam.bounds.y += geometry.loc.y;
+        }
+        seams
+    }
+
+    fn seam_under(&self, position: Point<f64, Logical>) -> Option<SplitSeam> {
+        self.visible_seams()
+            .into_iter()
+            .filter(|seam| crate::decorations::contains(seam_hit_rect(seam), position))
+            .max_by_key(|seam| seam.path.len())
+    }
+
+    pub(crate) fn begin_seam_drag(&mut self, position: Point<f64, Logical>) -> bool {
+        let keyboard = self.seat.get_keyboard().unwrap();
+        let modifiers = keyboard.modifier_state();
+        if !unmodified(&modifiers)
+            || keyboard.is_grabbed()
+            || self.seat.get_pointer().unwrap().is_grabbed()
+            || self.held_buttons.as_slice() != [0x110]
+            || self.fullscreen_window.is_some()
+            || self.pointer_drag.is_some()
+            || self.region_selection.is_some()
+            || self.seam_drag.is_some()
+        {
+            return false;
+        }
+        let Some(seam) = self.seam_under(position) else {
+            return false;
+        };
+        self.seam_drag = Some(SeamDrag {
+            seam,
+            origin: position,
+            cancelled: false,
+        });
+        tracing::debug!("Starting split seam resize");
+        true
+    }
+
+    pub(crate) fn update_seam_drag(&mut self, position: Point<f64, Logical>) {
+        let Some(drag) = self.seam_drag.as_ref().filter(|drag| !drag.cancelled) else {
+            return;
+        };
+        let ratio = seam_ratio_at(&drag.seam, drag.origin, position);
+        let path = drag.seam.path.clone();
+        if self.layout.set_split_ratio(&path, ratio) {
+            self.arrange();
+        }
+    }
+
+    pub(crate) fn finish_seam_drag(&mut self) {
+        if self.seam_drag.take().is_some() {
+            self.arrange();
+        }
+    }
+
+    pub(crate) fn cancel_seam_drag(&mut self) {
+        let Some(drag) = &mut self.seam_drag else {
+            return;
+        };
+        if drag.cancelled {
+            return;
+        }
+        drag.cancelled = true;
+        let path = drag.seam.path.clone();
+        let ratio = drag.seam.ratio;
+        if self.layout.set_split_ratio(&path, ratio) {
+            self.arrange();
+        }
+    }
+
+    pub(crate) fn seam_preview(&self) -> Option<Rect> {
+        if let Some(drag) = &self.seam_drag {
+            return (!drag.cancelled)
+                .then(|| {
+                    self.visible_seams()
+                        .into_iter()
+                        .find(|seam| seam.path == drag.seam.path)
+                        .map(|seam| seam_hit_rect(&seam))
+                })
+                .flatten();
+        }
+        if self.fullscreen_window.is_some()
+            || self.pointer_drag.is_some()
+            || self.region_selection.is_some()
+            || self.seat.get_pointer()?.is_grabbed()
+            || self.seat.get_keyboard()?.is_grabbed()
+            || !unmodified(&self.seat.get_keyboard()?.modifier_state())
+        {
+            return None;
+        }
+        self.seam_under(self.seat.get_pointer()?.current_location())
+            .map(|seam| seam_hit_rect(&seam))
+    }
+
+    pub(crate) fn seam_cursor(&self) -> Option<SplitDirection> {
+        if let Some(drag) = &self.seam_drag {
+            return (!drag.cancelled).then_some(drag.seam.direction);
+        }
+        self.seam_preview()?;
+        self.seam_under(self.seat.get_pointer()?.current_location())
+            .map(|seam| seam.direction)
     }
 
     pub(crate) fn begin_layout_drag(
@@ -144,6 +280,8 @@ impl Compositor {
     ) {
         if !self.seat.owns(seat)
             || self.pointer_drag.is_some()
+            || self.seam_drag.is_some()
+            || self.region_selection.is_some()
             || self.held_buttons.as_slice() != [0x110]
         {
             tracing::debug!(
@@ -268,7 +406,7 @@ impl Compositor {
                 height: geometry.size.h,
             })
             .and_then(|bounds| output_edge_at(bounds, position).map(|side| (bounds, side)));
-        let (action, preview) = if let Some((bounds, placement)) = edge {
+        let (action, mut preview) = if let Some((bounds, placement)) = edge {
             (
                 DropAction::Dock(self.view_selection().to_vec(), placement),
                 DropPreview {
@@ -351,9 +489,16 @@ impl Compositor {
                 .into_iter()
                 .find(|tile| crate::decorations::contains(tile.outer, position))?;
             let placement = placement_at(tile.outer, position);
+            let into_source = drop_into_source(
+                &self.layout,
+                &drag.source,
+                drag.tab_path.as_deref(),
+                &tile.window,
+            );
             let action = DropAction::Tile(tile.window, placement);
             let mut candidate = self.layout.clone();
             let (action, bounds, placement) = if placement != DropPlacement::Tab
+                && into_source
                 && !apply_drop(
                     &mut candidate,
                     &drag.source,
@@ -389,13 +534,46 @@ impl Compositor {
         // Preview and release share the same candidate operation. A subtree
         // cannot advertise a drop into itself or another rejected destination.
         let mut candidate = self.layout.clone();
-        apply_drop(
+        if !apply_drop(
             &mut candidate,
             &drag.source,
             drag.tab_path.as_deref(),
             &action,
-        )
-        .then_some((action, preview))
+        ) {
+            return None;
+        }
+        // Detaching the source can collapse an ancestor and enlarge the target.
+        // Show the actual resulting source footprint, including gaps and tab
+        // strips, instead of a guessed half of the old destination rectangle.
+        if preview.placement != DropPlacement::Tab {
+            let moved = drag
+                .tab_path
+                .as_deref()
+                .map(|path| self.layout.windows_at(path))
+                .unwrap_or_else(|| vec![drag.source.clone()]);
+            if let Some(geometry) = self
+                .space
+                .outputs()
+                .next()
+                .and_then(|output| self.space.output_geometry(output))
+            {
+                let appearance = &self.config.appearance;
+                let scene = candidate.rectangles_with_tabs_in_view(
+                    self.navigation.current(),
+                    geometry.size.w,
+                    geometry.size.h,
+                    appearance.margin,
+                    appearance.gap,
+                    appearance.tab_height,
+                );
+                if let Some(mut rect) = moved_footprint(&candidate, &scene, &moved) {
+                    rect.x += geometry.loc.x;
+                    rect.y += geometry.loc.y;
+                    preview.rect = rect;
+                }
+            }
+        }
+        Some((action, preview))
     }
 
     pub(crate) fn drop_preview(&self) -> Option<DropPreview> {
@@ -429,6 +607,87 @@ impl Compositor {
     }
 }
 
+/// Tearing out is an explicit self-drop gesture. A rejected operation onto
+/// another panel (including an unchanged sibling placement) must stay a no-op.
+fn drop_into_source<T: Clone + PartialEq>(
+    layout: &Layout<T>,
+    source: &T,
+    source_path: Option<&[usize]>,
+    target: &T,
+) -> bool {
+    source_path
+        .map(|path| layout.windows_at(path).contains(target))
+        .unwrap_or_else(|| source == target)
+}
+
+fn moved_footprint<T: Clone + PartialEq>(
+    layout: &Layout<T>,
+    scene: &fractal_core::LayoutScene<T>,
+    moved: &[T],
+) -> Option<Rect> {
+    let panels = scene
+        .windows
+        .iter()
+        .filter(|(window, _)| moved.contains(window))
+        .map(|(_, rect)| *rect);
+    let groups = scene.tab_bars.iter().filter_map(|bar| {
+        let (_, parent) = bar.tabs.first()?.path.split_last()?;
+        let windows = layout.windows_at(parent);
+        (!windows.is_empty() && windows.iter().all(|window| moved.contains(window)))
+            .then_some(bar.bounds)
+    });
+    panels.chain(groups).reduce(|a, b| {
+        let x = a.x.min(b.x);
+        let y = a.y.min(b.y);
+        Rect {
+            x,
+            y,
+            width: (a.x + a.width).max(b.x + b.width) - x,
+            height: (a.y + a.height).max(b.y + b.height) - y,
+        }
+    })
+}
+
+fn unmodified(modifiers: &smithay::input::keyboard::ModifiersState) -> bool {
+    !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.logo
+        && !modifiers.iso_level3_shift
+        && !modifiers.iso_level5_shift
+}
+
+fn seam_hit_rect(seam: &SplitSeam) -> Rect {
+    let mut rect = seam.rect;
+    match seam.direction {
+        SplitDirection::Right => {
+            let width = rect.width.max(6).min(seam.bounds.width);
+            rect.x -= (width - rect.width) / 2;
+            rect.width = width;
+        }
+        SplitDirection::Below => {
+            let height = rect.height.max(6).min(seam.bounds.height);
+            rect.y -= (height - rect.height) / 2;
+            rect.height = height;
+        }
+    }
+    rect
+}
+
+fn seam_ratio_at(
+    seam: &SplitSeam,
+    origin: Point<f64, Logical>,
+    position: Point<f64, Logical>,
+) -> i32 {
+    let (distance, available) = match seam.direction {
+        SplitDirection::Right => (position.x - origin.x, seam.bounds.width - seam.rect.width),
+        SplitDirection::Below => (position.y - origin.y, seam.bounds.height - seam.rect.height),
+    };
+    (f64::from(seam.ratio) + distance * 10000.0 / f64::from(available.max(1)))
+        .round()
+        .clamp(500.0, 9500.0) as i32
+}
+
 fn move_toward<T: Clone + PartialEq>(
     layout: &mut Layout<T>,
     source: &T,
@@ -444,13 +703,7 @@ fn move_toward<T: Clone + PartialEq>(
     let Some(target) = direction.neighbor(Some(source), rectangles) else {
         return false;
     };
-    let placement = match direction {
-        FocusDirection::Left => DropPlacement::Left,
-        FocusDirection::Right => DropPlacement::Right,
-        FocusDirection::Up => DropPlacement::Above,
-        FocusDirection::Down => DropPlacement::Below,
-    };
-    layout.move_window(source, &target, placement)
+    layout.swap_windows(source, &target)
 }
 
 fn apply_drop<T: Clone + PartialEq>(
@@ -561,6 +814,153 @@ fn preview_rect(mut rect: Rect, placement: DropPlacement) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seam_drag_preserves_grab_offset_and_reverses_without_jumps() {
+        let seam = SplitSeam {
+            path: vec![],
+            ratio: 6000,
+            direction: SplitDirection::Right,
+            bounds: Rect {
+                x: 10,
+                y: 20,
+                width: 816,
+                height: 600,
+            },
+            rect: Rect {
+                x: 490,
+                y: 20,
+                width: 16,
+                height: 600,
+            },
+        };
+        let start = (491.0, 100.0).into();
+        assert_eq!(seam_ratio_at(&seam, start, start), 6000);
+        assert_eq!(seam_ratio_at(&seam, start, (492.0, 100.0).into()), 6013);
+        assert_eq!(seam_ratio_at(&seam, start, (531.0, 100.0).into()), 6500);
+        assert_eq!(seam_ratio_at(&seam, start, (451.0, 100.0).into()), 5500);
+        assert_eq!(seam_ratio_at(&seam, start, (10000.0, 100.0).into()), 9500);
+        assert_eq!(seam_ratio_at(&seam, start, (-10000.0, 100.0).into()), 500);
+        let horizontal = SplitSeam {
+            direction: SplitDirection::Below,
+            bounds: Rect {
+                width: 600,
+                height: 816,
+                ..seam.bounds
+            },
+            rect: Rect {
+                x: 10,
+                y: 500,
+                width: 600,
+                height: 16,
+            },
+            ..seam
+        };
+        assert_eq!(
+            seam_ratio_at(&horizontal, start, (491.0, 140.0).into()),
+            6500
+        );
+    }
+
+    #[test]
+    fn seam_hit_bands_are_usable_when_gaps_are_hidden() {
+        let seam = SplitSeam {
+            path: vec![],
+            ratio: 5000,
+            direction: SplitDirection::Right,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            rect: Rect {
+                x: 50,
+                y: 0,
+                width: 0,
+                height: 100,
+            },
+        };
+        assert_eq!(
+            seam_hit_rect(&seam),
+            Rect {
+                x: 47,
+                y: 0,
+                width: 6,
+                height: 100
+            }
+        );
+        let small = SplitSeam {
+            bounds: Rect {
+                width: 2,
+                ..seam.bounds
+            },
+            rect: Rect { x: 1, ..seam.rect },
+            ..seam
+        };
+        assert_eq!(seam_hit_rect(&small).width, 2);
+    }
+
+    #[test]
+    fn drop_footprint_uses_post_detach_geometry_and_includes_moved_tab_headers() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        assert!(apply_drop(
+            &mut layout,
+            &1,
+            None,
+            &DropAction::Tile(2, DropPlacement::Above)
+        ));
+        let scene = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        let footprint = moved_footprint(&layout, &scene, &[1]).unwrap();
+        assert_eq!(footprint.width, 768);
+        assert_eq!(
+            footprint,
+            scene.windows.iter().find(|(id, _)| *id == 1).unwrap().1
+        );
+        layout.insert_tab(3, Some(&1));
+        let scene = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        let footprint = moved_footprint(&layout, &scene, &[1, 3]).unwrap();
+        assert_eq!(footprint, scene.tab_bars[0].bounds);
+    }
+
+    #[test]
+    fn keyboard_swaps_preserve_every_slot_and_reverse_exactly() {
+        let mut layout = Layout::default();
+        layout.insert(1, None, SplitDirection::Right);
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.insert(3, Some(&2), SplitDirection::Below);
+        layout.resize(&1, FocusDirection::Right, 20);
+        let before = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        let source_rect = before.windows.iter().find(|(id, _)| *id == 1).unwrap().1;
+        let target_rect = before.windows.iter().find(|(id, _)| *id == 2).unwrap().1;
+        assert!(move_toward(
+            &mut layout,
+            &1,
+            FocusDirection::Right,
+            &before.windows
+        ));
+        let after = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        assert_eq!(
+            after.windows.iter().find(|(id, _)| *id == 1).unwrap().1,
+            target_rect
+        );
+        assert_eq!(
+            after.windows.iter().find(|(id, _)| *id == 2).unwrap().1,
+            source_rect
+        );
+        assert!(move_toward(
+            &mut layout,
+            &1,
+            FocusDirection::Left,
+            &after.windows
+        ));
+        assert_eq!(
+            layout.rectangles_with_tabs(800, 600, 16, 16, 28).windows,
+            before.windows
+        );
+    }
 
     #[test]
     fn keyboard_moves_follow_visible_geometry_and_stop_at_edges() {
@@ -723,6 +1123,39 @@ mod tests {
         }
         assert!(!crate::decorations::contains(rect, (500.0, 250.0).into()));
         assert!(!crate::decorations::contains(rect, (300.0, 450.0).into()));
+    }
+
+    #[test]
+    fn unchanged_sibling_drop_is_not_reinterpreted_as_tab_tear_out() {
+        let mut layout = Layout::default();
+        layout.insert_tab(0, None);
+        layout.insert_tab(1, Some(&0));
+        layout.insert(2, Some(&1), SplitDirection::Right);
+        layout.resize(&1, FocusDirection::Right, 20);
+        let before = format!("{layout:?}");
+        assert!(!apply_drop(
+            &mut layout,
+            &1,
+            None,
+            &DropAction::Tile(2, DropPlacement::Left)
+        ));
+        assert!(!drop_into_source(&layout, &1, None, &2));
+        assert_eq!(format!("{layout:?}"), before);
+        // Detach really would change this layout, so guarding its eligibility
+        // matters rather than merely relying on a rejected fallback operation.
+        let mut candidate = layout.clone();
+        assert!(apply_drop(
+            &mut candidate,
+            &1,
+            None,
+            &DropAction::Detach(DropPlacement::Left)
+        ));
+        assert_ne!(format!("{candidate:?}"), before);
+        assert!(drop_into_source(&layout, &1, None, &1));
+        let scene = layout.rectangles_with_tabs(800, 600, 16, 16, 28);
+        let path = &scene.tab_bars[0].tabs[1].path;
+        assert!(drop_into_source(&layout, &1, Some(path), &2));
+        assert!(!drop_into_source(&layout, &1, Some(path), &0));
     }
 
     #[test]

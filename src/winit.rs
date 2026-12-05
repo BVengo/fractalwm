@@ -63,6 +63,9 @@ pub fn init_winit(
 
             match event {
                 WinitEvent::Resized { size, .. } => {
+                    state.cancel_seam_drag();
+                    state.cancel_layout_drag();
+                    state.cancel_region_selection();
                     output.change_current_state(
                         Some(Mode {
                             size,
@@ -74,6 +77,10 @@ pub fn init_winit(
                     );
                     state.arrange();
                 }
+                WinitEvent::Focus(false) => {
+                    state.release_host_input();
+                    backend.window().set_cursor(CursorIcon::Default);
+                }
                 WinitEvent::Input(event) => {
                     state.process_input_event(event);
 
@@ -81,6 +88,13 @@ pub fn init_winit(
                         .window()
                         .set_cursor(if state.pointer_drag.is_some() {
                             CursorIcon::Grabbing
+                        } else if state.region_selection.is_some() {
+                            CursorIcon::Crosshair
+                        } else if let Some(direction) = state.seam_cursor() {
+                            match direction {
+                                fractal_core::SplitDirection::Right => CursorIcon::EwResize,
+                                fractal_core::SplitDirection::Below => CursorIcon::NsResize,
+                            }
                         } else {
                             CursorIcon::Default
                         });
