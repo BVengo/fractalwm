@@ -7,7 +7,7 @@ use smithay::{
         find_popup_root_surface, get_popup_toplevel_coords,
     },
     input::pointer::Focus,
-    reexports::wayland_server::protocol::{wl_seat, wl_surface::WlSurface},
+    reexports::wayland_server::protocol::{wl_output, wl_seat, wl_surface::WlSurface},
     utils::Serial,
     wayland::shell::xdg::{
         PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -21,6 +21,36 @@ impl XdgShellHandler for Compositor {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.add_window(surface);
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        output: Option<wl_output::WlOutput>,
+    ) {
+        let window = self.layout.windows().into_iter().find(|window| {
+            window.toplevel() == Some(&surface) && self.space.element_location(window).is_some()
+        });
+        // Hidden tabs cannot take over the current view. There is only one
+        // nested output; requests naming an unknown output are declined.
+        let output_supported = output
+            .as_ref()
+            .is_none_or(|requested| self.space.outputs().any(|output| output.owns(requested)));
+        if let Some(window) = window.filter(|_| output_supported) {
+            surface.with_pending_state(|state| state.fullscreen_output = output);
+            self.set_fullscreen(Some(window.clone()));
+            self.focus_window(Some(&window), smithay::utils::SERIAL_COUNTER.next_serial());
+        } else if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if self.fullscreen_window.as_ref().and_then(Window::toplevel) == Some(&surface) {
+            self.set_fullscreen(None);
+        } else if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {

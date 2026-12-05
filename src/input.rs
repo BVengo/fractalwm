@@ -96,6 +96,7 @@ impl Compositor {
                     Some(Action::ResizeRight) => self.resize_focused(FocusDirection::Right),
                     Some(Action::ResizeUp) => self.resize_focused(FocusDirection::Up),
                     Some(Action::ResizeDown) => self.resize_focused(FocusDirection::Down),
+                    Some(Action::Fullscreen) => self.toggle_fullscreen(serial),
                     None => {}
                 }
             }

@@ -29,7 +29,7 @@ use crate::{
     config::Config,
     launcher::{LaunchCommand, Launcher},
 };
-use fractal_core::{FocusDirection, Layout, SplitDirection};
+use fractal_core::{FocusDirection, Layout, Rect, SplitDirection};
 use smithay::input::keyboard::Keycode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub struct Compositor {
 
     pub space: Space<Window>,
     pub(crate) layout: Layout<Window>,
+    pub(crate) fullscreen_window: Option<Window>,
     pub(crate) insert_mode: InsertMode,
     pub(crate) config: Config,
     pub(crate) intercepted_keys: Vec<Keycode>,
@@ -111,6 +112,7 @@ impl Compositor {
 
             space,
             layout,
+            fullscreen_window: None,
             insert_mode: InsertMode::Split(SplitDirection::Right),
             config,
             intercepted_keys: Vec::new(),
@@ -179,12 +181,24 @@ impl Compositor {
             return;
         };
 
-        let rectangles = self.layout.rectangles_with_gap(
-            geometry.size.w,
-            geometry.size.h,
-            self.config.appearance.margin,
-            self.config.appearance.gap,
-        );
+        let rectangles = if let Some(window) = &self.fullscreen_window {
+            vec![(
+                window.clone(),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: geometry.size.w,
+                    height: geometry.size.h,
+                },
+            )]
+        } else {
+            self.layout.rectangles_with_gap(
+                geometry.size.w,
+                geometry.size.h,
+                self.config.appearance.margin,
+                self.config.appearance.gap,
+            )
+        };
         for window in self.layout.windows() {
             if !rectangles
                 .iter()
@@ -215,7 +229,11 @@ impl Compositor {
                     ToplevelState::TiledTop,
                     ToplevelState::TiledBottom,
                 ] {
-                    state.states.set(edge);
+                    if self.fullscreen_window.as_ref() == Some(&window) {
+                        state.states.unset(edge);
+                    } else {
+                        state.states.set(edge);
+                    }
                 }
             });
 
@@ -316,7 +334,12 @@ impl Compositor {
                 .layout
                 .insert_tab(window.clone(), focused_window.as_ref()),
         }
-        self.arrange();
+        // New windows become visible and focused in the preserved tiled layout.
+        if self.fullscreen_window.is_some() {
+            self.set_fullscreen(None);
+        } else {
+            self.arrange();
+        }
         let focus = if self.space.element_location(&window).is_some() {
             Some(window)
         } else {
@@ -330,7 +353,11 @@ impl Compositor {
             return;
         };
         if let Some(window) = self.layout.cycle_tab(&focused, backwards) {
-            self.arrange();
+            if self.fullscreen_window.is_some() {
+                self.set_fullscreen(None);
+            } else {
+                self.arrange();
+            }
             let focus = if self.space.element_location(&window).is_some() {
                 Some(window)
             } else {
@@ -348,14 +375,62 @@ impl Compositor {
             .find(|window| window.toplevel() == Some(surface));
 
         if let Some(window) = window {
+            if self.fullscreen_window.as_ref() == Some(&window) {
+                self.fullscreen_window = None;
+            }
             self.layout.remove(&window);
             self.space.unmap_elem(&window);
             self.arrange();
         }
     }
 
+    /// Change only the view; the recursive layout remains intact.
+    pub(crate) fn set_fullscreen(&mut self, window: Option<Window>) {
+        if self.fullscreen_window == window {
+            return;
+        }
+        self.fullscreen_window = window;
+        for candidate in self.layout.windows() {
+            if let Some(toplevel) = candidate.toplevel() {
+                toplevel.with_pending_state(|state| {
+                    if self.fullscreen_window.as_ref() == Some(&candidate) {
+                        state.states.set(ToplevelState::Fullscreen);
+                    } else {
+                        state.states.unset(ToplevelState::Fullscreen);
+                        state.fullscreen_output = None;
+                    }
+                });
+            }
+        }
+        // Arrange first so mapped windows receive size and fullscreen state in
+        // one configure. Also notify windows hidden by the new fullscreen view.
+        self.arrange();
+        for candidate in self.layout.windows() {
+            if let Some(toplevel) = candidate.toplevel()
+                && toplevel.is_initial_configure_sent()
+            {
+                toplevel.send_pending_configure();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_fullscreen(&mut self, serial: Serial) {
+        let Some(window) = self.focused_window() else {
+            return;
+        };
+        if self.fullscreen_window.as_ref() == Some(&window) {
+            self.set_fullscreen(None);
+        } else {
+            self.set_fullscreen(Some(window.clone()));
+        }
+        self.focus_window(Some(&window), serial);
+    }
+
     /// Focus the given window, or clear keyboard focus when given None.
     pub(crate) fn focus_window(&mut self, window: Option<&Window>, serial: Serial) {
+        if self.fullscreen_window.is_some() && self.fullscreen_window.as_ref() != window {
+            self.set_fullscreen(None);
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };

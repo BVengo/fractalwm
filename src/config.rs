@@ -25,6 +25,7 @@ pub enum Action {
     ResizeRight,
     ResizeUp,
     ResizeDown,
+    Fullscreen,
 }
 
 const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
@@ -43,6 +44,7 @@ const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
     ("resize_right", Action::ResizeRight, "Ctrl+Alt+Shift+Right"),
     ("resize_up", Action::ResizeUp, "Ctrl+Alt+Shift+Up"),
     ("resize_down", Action::ResizeDown, "Ctrl+Alt+Shift+Down"),
+    ("fullscreen", Action::Fullscreen, "Ctrl+Alt+F"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +396,29 @@ mod tests {
     #[test]
     fn shipped_configuration_is_valid() {
         Config::parse(include_str!("../config.example.toml")).unwrap();
+    }
+
+    #[test]
+    fn fullscreen_binding_can_be_remapped_or_disabled() {
+        let default = Config::default();
+        assert_eq!(
+            default.keybindings.action(&modifiers(), Keysym::F),
+            Some(Action::Fullscreen)
+        );
+        let remapped = Config::parse("[keybindings]\nfullscreen = 'Super+F'").unwrap();
+        assert_eq!(remapped.keybindings.action(&modifiers(), Keysym::F), None);
+        assert_eq!(
+            remapped.keybindings.action(
+                &ModifiersState {
+                    logo: true,
+                    ..Default::default()
+                },
+                Keysym::F
+            ),
+            Some(Action::Fullscreen)
+        );
+        let disabled = Config::parse("[keybindings]\nfullscreen = ''").unwrap();
+        assert_eq!(disabled.keybindings.action(&modifiers(), Keysym::F), None);
     }
 
     #[test]
