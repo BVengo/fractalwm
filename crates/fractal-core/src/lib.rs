@@ -27,6 +27,29 @@ pub enum FocusDirection {
 }
 
 impl FocusDirection {
+    /// Find the nearest visible neighbor using the scene's actual tile geometry.
+    /// Zero-area rectangles are ignored, edges do not wrap, and an absent target
+    /// selects the first visible window.
+    pub fn neighbor<T: Clone + PartialEq>(
+        self,
+        target: Option<&T>,
+        rectangles: &[(T, Rect)],
+    ) -> Option<T> {
+        let visible = || {
+            rectangles
+                .iter()
+                .filter(|(_, rect)| rect.width > 0 && rect.height > 0)
+        };
+        let Some((_, from)) = visible().find(|(window, _)| Some(window) == target) else {
+            return visible().next().map(|(window, _)| window.clone());
+        };
+        visible()
+            .filter(|(window, _)| Some(window) != target)
+            .filter_map(|(window, rect)| self.rank(*from, *rect).map(|rank| (window, rank)))
+            .min_by_key(|(_, rank)| *rank)
+            .map(|(window, _)| window.clone())
+    }
+
     fn rank(self, from: Rect, to: Rect) -> Option<(bool, i64, i64)> {
         let (start, end, cross_start, cross_end) = match self {
             Self::Left | Self::Right => (
@@ -353,21 +376,10 @@ impl<T: Clone + PartialEq> Layout<T> {
         margin: i32,
         gap: i32,
     ) -> Option<T> {
-        let rectangles: Vec<_> = self
-            .rectangles_with_gap(width, height, margin, gap)
-            .into_iter()
-            .filter(|(_, rect)| rect.width > 0 && rect.height > 0)
-            .collect();
-        let Some((_, from)) = rectangles.iter().find(|(window, _)| Some(window) == target) else {
-            return rectangles.first().map(|(window, _)| window.clone());
-        };
-
-        rectangles
-            .iter()
-            .filter(|(window, _)| Some(window) != target)
-            .filter_map(|(window, rect)| direction.rank(*from, *rect).map(|rank| (window, rank)))
-            .min_by_key(|(_, rank)| *rank)
-            .map(|(window, _)| window.clone())
+        direction.neighbor(
+            target,
+            &self.rectangles_with_gap(width, height, margin, gap),
+        )
     }
 
     /// Compute rectangles within the output, shrinking margins and gaps as needed.
@@ -991,6 +1003,245 @@ impl<T: Clone + PartialEq> Node<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_uses_rendered_rectangles_and_skips_invisible_content() {
+        let rectangles = [
+            (
+                1,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            // A large tab bar can push this tile below the focused one.
+            (
+                2,
+                Rect {
+                    x: 120,
+                    y: 130,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            (
+                3,
+                Rect {
+                    x: 240,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            (
+                4,
+                Rect {
+                    x: 105,
+                    y: 0,
+                    width: 0,
+                    height: 100,
+                },
+            ),
+        ];
+        assert_eq!(
+            FocusDirection::Right.neighbor(Some(&1), &rectangles),
+            Some(3)
+        );
+        assert_eq!(FocusDirection::Right.neighbor(Some(&3), &rectangles), None);
+        assert_eq!(
+            FocusDirection::Down.neighbor(Some(&1), &rectangles),
+            Some(2)
+        );
+        assert_eq!(
+            FocusDirection::Left.neighbor(Some(&4), &rectangles),
+            Some(1)
+        );
+        assert_eq!(FocusDirection::Up.neighbor(None, &rectangles), Some(1));
+        assert_eq!(FocusDirection::Up.neighbor(Some(&99), &rectangles), Some(1));
+        assert_eq!(FocusDirection::Up.neighbor::<u8>(None, &[]), None);
+    }
+
+    // Enumerate every ordered four-leaf binary tree, using horizontal splits,
+    // vertical splits, and tab groups with either selected child at every node.
+    // This covers hidden targets, nested groups, collapsing ancestors, and tabs
+    // whose first visible representative belongs to a deeper group.
+    fn small_trees(start: u8, length: u8) -> Vec<Node<u8>> {
+        if length == 1 {
+            return vec![Node::Window(start)];
+        }
+        let mut trees = Vec::new();
+        for first_length in 1..length {
+            for first in small_trees(start, first_length) {
+                for second in small_trees(start + first_length, length - first_length) {
+                    for direction in [SplitDirection::Right, SplitDirection::Below] {
+                        trees.push(Node::Split {
+                            direction,
+                            ratio: 50,
+                            first: Box::new(first.clone()),
+                            second: Box::new(second.clone()),
+                        });
+                    }
+                    for active in 0..2 {
+                        trees.push(Node::Tabs {
+                            children: vec![first.clone(), second.clone()],
+                            active,
+                        });
+                    }
+                }
+            }
+        }
+        trees
+    }
+
+    fn assert_tree_invariants(node: &Node<u8>) {
+        match node {
+            Node::Window(_) => {}
+            Node::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                assert!((5..=95).contains(ratio));
+                assert_tree_invariants(first);
+                assert_tree_invariants(second);
+            }
+            Node::Tabs { children, active } => {
+                assert!(children.len() >= 2);
+                assert!(*active < children.len());
+                for child in children {
+                    assert_tree_invariants(child);
+                }
+            }
+        }
+    }
+
+    fn assert_layout_invariants(layout: &Layout<u8>) {
+        let mut windows = layout.windows();
+        windows.sort_unstable();
+        assert_eq!(windows, [1, 2, 3, 4]);
+        let root = layout.root.as_ref().unwrap();
+        assert_tree_invariants(root);
+        for (width, height) in [
+            (0, 0),
+            (1, 3),
+            (3, 1),
+            (3, 3),
+            (101, 79),
+            (i32::MAX, i32::MAX),
+        ] {
+            let scene = layout.rectangles_with_tabs(width, height, 17, 23, 31);
+            let rectangles: Vec<_> = scene
+                .windows
+                .iter()
+                .map(|(_, rect)| rect)
+                .chain(scene.tab_bars.iter().map(|bar| &bar.rect))
+                .collect();
+            for rect in &rectangles {
+                assert!(rect.x >= 0 && rect.y >= 0 && rect.width >= 0 && rect.height >= 0);
+                assert!(rect.x + rect.width <= width && rect.y + rect.height <= height);
+            }
+            for (index, a) in rectangles.iter().enumerate() {
+                for b in &rectangles[index + 1..] {
+                    assert!(
+                        a.width == 0
+                            || a.height == 0
+                            || b.width == 0
+                            || b.height == 0
+                            || a.x + a.width <= b.x
+                            || b.x + b.width <= a.x
+                            || a.y + a.height <= b.y
+                            || b.y + b.height <= a.y
+                    );
+                }
+            }
+            for bar in &scene.tab_bars {
+                assert_eq!(
+                    bar.tabs.iter().map(|tab| tab.rect.width).sum::<i32>(),
+                    bar.rect.width
+                );
+                assert_eq!(bar.tabs.iter().filter(|tab| tab.active).count(), 1);
+                for tab in &bar.tabs {
+                    assert_eq!(
+                        root.at(&tab.path).unwrap().first_visible(),
+                        &tab.representative
+                    );
+                }
+            }
+            for (window, _) in scene.windows {
+                assert!(root.visible_contains(&window));
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_four_leaf_moves_selection_and_resize_preserve_invariants() {
+        for root in small_trees(1, 4) {
+            let layout = Layout { root: Some(root) };
+            assert_layout_invariants(&layout);
+            for source in 1..=4 {
+                let mut selected = layout.clone();
+                assert_eq!(selected.select_tab(&source), Some(source));
+                assert!(selected.root.as_ref().unwrap().visible_contains(&source));
+                for direction in [
+                    FocusDirection::Left,
+                    FocusDirection::Right,
+                    FocusDirection::Up,
+                    FocusDirection::Down,
+                ] {
+                    for delta in [i32::MIN, -5, 0, 5, i32::MAX] {
+                        let mut resized = selected.clone();
+                        resized.resize(&source, direction, delta);
+                        assert_layout_invariants(&resized);
+                    }
+                }
+                for target in 1..=4 {
+                    for placement in [
+                        DropPlacement::Left,
+                        DropPlacement::Right,
+                        DropPlacement::Above,
+                        DropPlacement::Below,
+                        DropPlacement::Tab,
+                    ] {
+                        let mut moved = layout.clone();
+                        moved.move_window(&source, &target, placement);
+                        assert_layout_invariants(&moved);
+                        let mut moved = layout.clone();
+                        moved.move_tab(&source, &target, placement);
+                        assert_layout_invariants(&moved);
+                    }
+                }
+            }
+            for bar in layout.rectangles_with_tabs(1000, 1000, 0, 0, 20).tab_bars {
+                for tab in bar.tabs {
+                    let mut selected = layout.clone();
+                    assert_eq!(selected.select_tab_at(&tab.path), Some(tab.representative));
+                    assert!(
+                        selected
+                            .root
+                            .as_ref()
+                            .unwrap()
+                            .visible_contains(&tab.representative)
+                    );
+                    for target in 1..=4 {
+                        for placement in [
+                            DropPlacement::Left,
+                            DropPlacement::Right,
+                            DropPlacement::Above,
+                            DropPlacement::Below,
+                            DropPlacement::Tab,
+                        ] {
+                            let mut moved = layout.clone();
+                            moved.move_tab_at(&tab.path, &target, placement);
+                            assert_layout_invariants(&moved);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn moving_leaves_creates_splits_and_tabs_without_losing_windows() {
