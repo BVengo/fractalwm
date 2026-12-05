@@ -1,6 +1,6 @@
 //! Compositor decorations share geometry with layout, pointer hit testing and rendering.
 use crate::Compositor;
-use fractal_core::Rect;
+use fractal_core::{DropPlacement, Rect};
 use smithay::{
     backend::renderer::{
         element::{
@@ -24,11 +24,16 @@ pub(crate) struct WindowDecoration {
 
 #[derive(Clone)]
 pub(crate) struct TabDecoration {
-    pub window: Window,
     pub active: bool,
     pub rect: Rect,
     pub path: Vec<usize>,
     pub title: String,
+}
+
+pub(crate) struct TabGroupDecoration {
+    pub rect: Rect,
+    pub bounds: Rect,
+    pub path: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -36,6 +41,7 @@ pub(crate) struct DecorationScene {
     pub windows: Vec<WindowDecoration>,
     pub tabs: Vec<TabDecoration>,
     pub bars: Vec<Rect>,
+    pub groups: Vec<TabGroupDecoration>,
 }
 
 impl Compositor {
@@ -63,6 +69,7 @@ impl Compositor {
                 }],
                 tabs: vec![],
                 bars: vec![],
+                groups: vec![],
             };
         }
         let appearance = &self.config.appearance;
@@ -80,8 +87,18 @@ impl Compositor {
         };
         let mut tabs = Vec::new();
         let mut bars = Vec::new();
+        let mut groups = Vec::new();
         for bar in scene.tab_bars {
             let rect = translate(bar.rect);
+            if let Some(tab) = bar.tabs.first()
+                && let Some((_, path)) = tab.path.split_last()
+            {
+                groups.push(TabGroupDecoration {
+                    rect,
+                    bounds: translate(bar.bounds),
+                    path: path.to_vec(),
+                });
+            }
             let titles: Vec<_> = bar
                 .tabs
                 .iter()
@@ -102,7 +119,6 @@ impl Compositor {
             bars.push(rect);
             tabs.extend(bar.tabs.into_iter().zip(titles).zip(rectangles).map(
                 |((tab, title), rect)| TabDecoration {
-                    window: tab.representative,
                     active: tab.active,
                     rect,
                     path: tab.path,
@@ -125,6 +141,7 @@ impl Compositor {
                 .collect(),
             tabs,
             bars,
+            groups,
         }
     }
 
@@ -133,14 +150,6 @@ impl Compositor {
             .tabs
             .into_iter()
             .find(|tab| contains(tab.rect, point))
-    }
-
-    pub(crate) fn tile_under(&self, point: Point<f64, Logical>) -> Option<(Window, Rect)> {
-        self.decoration_scene()
-            .windows
-            .into_iter()
-            .find(|tile| contains(tile.outer, point))
-            .map(|tile| (tile.window, tile.outer))
     }
 }
 
@@ -286,10 +295,107 @@ impl DecorationRenderer {
         solids.extend(bars.into_iter().map(|bar| (bar, appearance.background)));
         let mut elements = Vec::new();
         // Custom elements render from front to back, ahead of application surfaces.
-        if let Some(rect) = state.drop_preview() {
+        if let Some(preview) = state.drop_preview() {
+            let mut overlay = Vec::new();
             let mut color = appearance.border_active;
-            color[3] = 0.35;
-            solids.insert(0, (rect, color));
+            color[3] = if preview.placement == DropPlacement::Tab {
+                0.18
+            } else {
+                0.3
+            };
+            if preview.reorder {
+                overlay.push((preview.rect, appearance.border_active));
+            } else {
+                // A tab drop keeps the whole region and adds a tab strip. A
+                // tiling drop highlights exactly the future half of the region.
+                if preview.placement == DropPlacement::Tab {
+                    let strip_height = appearance.tab_height.max(20).min(preview.rect.height);
+                    let tab_width = (preview.rect.width / 2).min(120);
+                    overlay.push((
+                        Rect {
+                            width: tab_width,
+                            height: strip_height,
+                            ..preview.rect
+                        },
+                        appearance.tab_active,
+                    ));
+                    overlay.push((
+                        Rect {
+                            x: preview.rect.x + tab_width,
+                            width: tab_width,
+                            height: strip_height,
+                            ..preview.rect
+                        },
+                        appearance.tab_selected,
+                    ));
+                }
+                overlay.extend(
+                    outline(preview.rect, 2)
+                        .into_iter()
+                        .map(|rect| (rect, appearance.border_active)),
+                );
+                overlay.push((preview.rect, color));
+            }
+            let base_count = overlay.len();
+            let choices: Vec<_> = if preview.tab_bar || preview.reorder {
+                vec![(preview.placement, preview.label, preview.target_rect)]
+            } else {
+                docking_choices(preview.target_rect)
+                    .into_iter()
+                    .map(|(placement, rect)| (placement, drop_label(placement), rect))
+                    .collect()
+            };
+            for (placement, label, zone) in choices {
+                let width = state
+                    .text
+                    .borrow_mut()
+                    .measure(label)
+                    .saturating_add(18)
+                    .min(zone.width);
+                let height = 26.min(zone.height);
+                if width < 20 || height < 18 {
+                    continue;
+                }
+                let chip = Rect {
+                    x: zone.x + (zone.width - width) / 2,
+                    y: zone.y + (zone.height - height) / 2,
+                    width,
+                    height,
+                };
+                let active = placement == preview.placement;
+                overlay.extend(outline(chip, 1).into_iter().map(|rect| {
+                    (
+                        rect,
+                        if active {
+                            appearance.border_active
+                        } else {
+                            appearance.border_passive
+                        },
+                    )
+                }));
+                overlay.push((
+                    chip,
+                    if active {
+                        appearance.tab_active
+                    } else {
+                        appearance.tab_background
+                    },
+                ));
+                labels.push((
+                    label.to_owned(),
+                    label_rect(chip, 6),
+                    if active {
+                        appearance.tab_active_text
+                    } else {
+                        appearance.tab_text
+                    },
+                ));
+            }
+            // Docking targets sit ahead of the drop fill and normal chrome.
+            let mut choices = overlay.split_off(base_count);
+            choices.append(&mut overlay);
+            choices.append(&mut solids);
+            solids = choices;
         }
         for (index, (text, rect, color)) in labels.iter().enumerate() {
             let needs_update = self.labels.get(index).is_none_or(|label| {
@@ -360,6 +466,97 @@ impl DecorationRenderer {
         );
         Ok(elements)
     }
+}
+
+fn drop_label(placement: DropPlacement) -> &'static str {
+    match placement {
+        DropPlacement::Tab => "Combine as tabs",
+        DropPlacement::Left => "Tile left",
+        DropPlacement::Right => "Tile right",
+        DropPlacement::Above => "Tile above",
+        DropPlacement::Below => "Tile below",
+    }
+}
+
+fn docking_choices(rect: Rect) -> [(DropPlacement, Rect); 5] {
+    let quarter_width = rect.width / 4;
+    let quarter_height = rect.height / 4;
+    let center_width = rect.width - 2 * quarter_width;
+    let center_height = rect.height - 2 * quarter_height;
+    [
+        (
+            DropPlacement::Left,
+            Rect {
+                width: quarter_width,
+                y: rect.y + quarter_height,
+                height: center_height,
+                ..rect
+            },
+        ),
+        (
+            DropPlacement::Right,
+            Rect {
+                x: rect.x + rect.width - quarter_width,
+                width: quarter_width,
+                y: rect.y + quarter_height,
+                height: center_height,
+            },
+        ),
+        (
+            DropPlacement::Above,
+            Rect {
+                x: rect.x + quarter_width,
+                width: center_width,
+                height: quarter_height,
+                ..rect
+            },
+        ),
+        (
+            DropPlacement::Below,
+            Rect {
+                x: rect.x + quarter_width,
+                width: center_width,
+                y: rect.y + rect.height - quarter_height,
+                height: quarter_height,
+            },
+        ),
+        (
+            DropPlacement::Tab,
+            Rect {
+                x: rect.x + quarter_width,
+                width: center_width,
+                y: rect.y + quarter_height,
+                height: center_height,
+            },
+        ),
+    ]
+}
+
+fn outline(rect: Rect, width: i32) -> [Rect; 4] {
+    let width = width.min(rect.width / 2).min(rect.height / 2).max(0);
+    [
+        Rect {
+            height: width,
+            ..rect
+        },
+        Rect {
+            y: rect.y + rect.height - width,
+            height: width,
+            ..rect
+        },
+        Rect {
+            y: rect.y + width,
+            width,
+            height: rect.height - 2 * width,
+            ..rect
+        },
+        Rect {
+            x: rect.x + rect.width - width,
+            y: rect.y + width,
+            width,
+            height: rect.height - 2 * width,
+        },
+    ]
 }
 
 fn window_title(window: &Window) -> String {
