@@ -1,4 +1,4 @@
-//! Startup configuration, independent of the Wayland connection.
+//! Startup and runtime configuration, independent of the Wayland connection.
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -20,6 +20,7 @@ pub enum Action {
     TabNew,
     TabNext,
     TabPrevious,
+    ReloadConfig,
 }
 
 const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
@@ -33,6 +34,7 @@ const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
     ("tab_new", Action::TabNew, "Ctrl+Alt+T"),
     ("tab_next", Action::TabNext, "Ctrl+Alt+Page_Down"),
     ("tab_previous", Action::TabPrevious, "Ctrl+Alt+Page_Up"),
+    ("reload_config", Action::ReloadConfig, "Ctrl+Alt+R"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,8 +167,15 @@ impl Default for Appearance {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    source: Option<ConfigSource>,
     pub appearance: Appearance,
     pub keybindings: Keybindings,
+}
+
+#[derive(Clone, Debug)]
+struct ConfigSource {
+    path: PathBuf,
+    required: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -179,6 +188,7 @@ struct RawConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            source: None,
             appearance: Appearance::default(),
             keybindings: Keybindings::compile(BTreeMap::new()).expect("valid default bindings"),
         }
@@ -200,15 +210,34 @@ impl Config {
         Self::load_path(&path, explicit.is_some())
     }
 
+    /// Read the same configuration location chosen at startup. A failed reload
+    /// leaves this configuration intact; callers apply only a successful result.
+    /// A missing default file resets settings to defaults and remains reloadable.
+    pub fn reload(&self) -> Result<Self, String> {
+        match &self.source {
+            Some(source) => Self::read_source(source.clone()),
+            None => Ok(Self::default()),
+        }
+    }
+
     fn load_path(path: &Path, required: bool) -> Result<Self, String> {
-        let source = match std::fs::read_to_string(path) {
-            Ok(source) => source,
-            Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+        let path = std::path::absolute(path)
+            .map_err(|error| format!("could not resolve config {}: {error}", path.display()))?;
+        Self::read_source(ConfigSource { path, required })
+    }
+
+    fn read_source(source: ConfigSource) -> Result<Self, String> {
+        let path = &source.path;
+        let mut config = match std::fs::read_to_string(path) {
+            Ok(contents) => Self::parse(&contents)
+                .map_err(|error| format!("invalid config {}: {error}", path.display()))?,
+            Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => {
+                Self::default()
             }
             Err(error) => return Err(format!("could not read config {}: {error}", path.display())),
         };
-        Self::parse(&source).map_err(|error| format!("invalid config {}: {error}", path.display()))
+        config.source = Some(source);
+        Ok(config)
     }
 
     fn parse(source: &str) -> Result<Self, String> {
@@ -227,6 +256,7 @@ impl Config {
             );
         }
         Ok(Self {
+            source: None,
             appearance: raw.appearance,
             keybindings: Keybindings::compile(raw.keybindings)?,
         })
@@ -253,6 +283,104 @@ mod tests {
             alt: true,
             ..Default::default()
         }
+    }
+
+    struct TemporaryConfig {
+        directory: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TemporaryConfig {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let directory = std::env::temp_dir().join(format!(
+                "fractalwm-config-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                COUNTER.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            Self {
+                path: directory.join("config.toml"),
+                directory,
+            }
+        }
+
+        fn write(&self, contents: &str) {
+            std::fs::write(&self.path, contents).unwrap();
+        }
+    }
+
+    impl Drop for TemporaryConfig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+
+    #[test]
+    fn reload_updates_settings_and_invalid_reload_preserves_current_config() {
+        let file = TemporaryConfig::new();
+        file.write("[appearance]\ngap = 8");
+        let config = Config::load(Some(&file.path)).unwrap();
+        file.write("[appearance]\ngap = 4\n[keybindings]\nreload_config = 'Super+R'");
+        let updated = config.reload().unwrap();
+        assert_eq!(config.appearance.gap, 8);
+        assert_eq!(updated.appearance.gap, 4);
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            updated.keybindings.action(&logo, Keysym::R),
+            Some(Action::ReloadConfig)
+        );
+        assert_eq!(updated.keybindings.action(&modifiers(), Keysym::R), None);
+
+        file.write("[appearance]\ngap = -1");
+        assert!(
+            updated
+                .reload()
+                .unwrap_err()
+                .contains(&file.path.display().to_string())
+        );
+        assert_eq!(updated.appearance.gap, 4);
+        assert_eq!(
+            updated.keybindings.action(&logo, Keysym::R),
+            Some(Action::ReloadConfig)
+        );
+        std::fs::remove_file(&file.path).unwrap();
+        assert!(updated.reload().is_err());
+    }
+
+    #[test]
+    fn reload_retains_missing_default_path_and_resets_deleted_default_to_defaults() {
+        let file = TemporaryConfig::new();
+        let config = Config::load_path(&file.path, false).unwrap();
+        file.write("[appearance]\nmargin = 3");
+        let updated = config.reload().unwrap();
+        assert_eq!(updated.appearance.margin, 3);
+        std::fs::remove_file(&file.path).unwrap();
+        let reset = updated.reload().unwrap();
+        assert_eq!(reset.appearance.margin, 16);
+        file.write("[appearance]\nmargin = 6");
+        assert_eq!(reset.reload().unwrap().appearance.margin, 6);
+    }
+
+    #[test]
+    fn relative_startup_path_is_anchored_for_reloading() {
+        let config = Config::load(Some(Path::new("./config.example.toml"))).unwrap();
+        let source = config.source.as_ref().unwrap();
+        assert!(source.path.is_absolute());
+        assert!(source.required);
+        assert_eq!(
+            config.reload().unwrap().appearance.margin,
+            config.appearance.margin
+        );
     }
 
     #[test]

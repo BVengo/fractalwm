@@ -242,6 +242,29 @@ impl Compositor {
         self.launcher.launch(&self.socket_name)
     }
 
+    pub(crate) fn reload_config(&mut self, serial: Serial) {
+        match self.config.reload() {
+            Ok(config) => {
+                let focused = self.focused_window();
+                self.config = config;
+                self.arrange();
+                // Keep keyboard focus on a mapped window after rearranging.
+                let focus = focused.and_then(|window| {
+                    if self.space.element_location(&window).is_some() {
+                        Some(window)
+                    } else {
+                        self.space.elements().next_back().cloned()
+                    }
+                });
+                self.focus_window(focus.as_ref(), serial);
+                tracing::info!("Configuration reloaded");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Configuration reload rejected; keeping current settings")
+            }
+        }
+    }
+
     fn focused_window(&self) -> Option<Window> {
         let focused_surface = self
             .seat

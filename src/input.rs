@@ -84,6 +84,7 @@ impl Compositor {
                     Some(Action::FocusDown) => self.focus_direction(FocusDirection::Down, serial),
                     Some(Action::TabNext) => self.cycle_tab(false, serial),
                     Some(Action::TabPrevious) => self.cycle_tab(true, serial),
+                    Some(Action::ReloadConfig) => self.reload_config(serial),
                     None => {}
                 }
             }

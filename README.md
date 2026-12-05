@@ -30,6 +30,7 @@ cargo run --locked
 | Ctrl+Alt+Arrow keys | Focus the nearest tile in that direction |
 | Ctrl+Alt+T | Place the next window in a tab beside the focused window |
 | Ctrl+Alt+Page Down / Page Up | Switch to the next / previous tab |
+| Ctrl+Alt+R | Reload configuration |
 
 
 Focus navigation follows the tile geometry, preferring windows aligned with the

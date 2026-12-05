@@ -3,7 +3,8 @@
 # An absolute XDG_CONFIG_HOME overrides ~/.config as the configuration directory.
 # A missing default file uses built-in defaults; an explicit missing file is an error.
 # Unspecified settings keep their defaults. Unknown settings and invalid values
-# produce a startup error.
+# produce a startup error. Press Ctrl+Alt+R to reload; invalid reloads keep the
+# current settings.
 # To override the application, place --command last; all remaining arguments
 # belong to the application:
 # cargo run --locked -- --config ./config.example.toml --command foot --title Fractal
@@ -31,3 +32,4 @@ focus_down = "Ctrl+Alt+Down"
 tab_new = "Ctrl+Alt+T"
 tab_next = "Ctrl+Alt+Page_Down"
 tab_previous = "Ctrl+Alt+Page_Up"
+reload_config = "Ctrl+Alt+R"
