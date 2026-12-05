@@ -1078,7 +1078,9 @@ impl<T: Clone + PartialEq> Node<T> {
                     .saturating_sub(children[*active].minimum_size().1)
                     .max(0),
             );
-            if height > 0 && bounds.width > 0 {
+            {
+                // Keep group metadata when styling hides the header or a tiny
+                // output leaves it no area; drag tear-out still needs bounds.
                 let rect = Rect { height, ..bounds };
                 let tabs = children
                     .iter()
@@ -1188,6 +1190,79 @@ impl<T: Clone + PartialEq> Node<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_tab_headers_keep_group_bounds_and_exact_paths() {
+        let mut layout = Layout::default();
+        layout.insert_tab(1, None);
+        layout.insert_tab(2, Some(&1));
+        layout.insert(3, Some(&2), SplitDirection::Right);
+        layout.insert_tab(4, Some(&3));
+        let scene = layout.rectangles_with_tabs(1000, 800, 0, 0, 0);
+        assert_eq!(
+            scene
+                .windows
+                .iter()
+                .map(|(window, _)| *window)
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert_eq!(scene.tab_bars.len(), 2);
+        assert_eq!(
+            scene.tab_bars[0].bounds,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800
+            }
+        );
+        assert_eq!(
+            scene.tab_bars[1].bounds,
+            Rect {
+                x: 500,
+                y: 0,
+                width: 500,
+                height: 800
+            }
+        );
+        for bar in &scene.tab_bars {
+            assert_eq!(bar.rect.height, 0);
+            assert_eq!(bar.tabs.len(), 2);
+            for tab in &bar.tabs {
+                assert_eq!(tab.rect.height, 0);
+                assert_eq!(
+                    layout
+                        .root
+                        .as_ref()
+                        .unwrap()
+                        .at(&tab.path)
+                        .unwrap()
+                        .first_visible(),
+                    &tab.representative
+                );
+            }
+        }
+        assert!(layout.detach_tab_at(&scene.tab_bars[0].tabs[1].path, DropPlacement::Right));
+        assert_eq!(visible(&layout), [1, 2, 4]);
+        let tiny = layout.rectangles_with_tabs(0, 0, 0, 0, 20);
+        assert_eq!(tiny.tab_bars.len(), 1);
+        assert_eq!(
+            tiny.tab_bars[0].bounds,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0
+            }
+        );
+        assert!(
+            tiny.tab_bars[0]
+                .tabs
+                .iter()
+                .all(|tab| tab.rect.width == 0 && tab.rect.height == 0)
+        );
+    }
 
     #[test]
     fn tile_center_drops_localize_tabs_inside_an_outer_tabbed_split() {
@@ -1784,7 +1859,8 @@ mod tests {
             layout
                 .rectangles_with_tabs(-1, -1, -1, -1, -1)
                 .tab_bars
-                .is_empty()
+                .iter()
+                .all(|bar| bar.rect.width == 0 && bar.rect.height == 0)
         );
     }
 

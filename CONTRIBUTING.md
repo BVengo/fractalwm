@@ -40,13 +40,6 @@ cargo build --locked
 xvfb-run -a python3 tests/runtime_smoke.py
 ```
 
-The test checks application focus while creating and cycling tabs, splitting
-inside a tab, navigating past hidden tabs, clicking and dragging tabs, dragging
-windows using borders and native title bars, moving windows into tabs, changing split proportions, restoring fullscreen,
-resizing, and shutting down. A second
-run verifies a TOML configuration that remaps launch to Super+Return. Both runs
-check configuration reload and that invalid reloads preserve the active shortcuts. Application
-logs use stable launch indices, and subprocess calls and focus waits have timeouts.
 Failures print compositor logs and relevant application events.
 
 To save screenshots for visual review, add `--screenshots /tmp/fractalwm-review`

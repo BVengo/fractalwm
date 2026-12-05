@@ -153,25 +153,23 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
                 run("xdotool", "key", "--clearmodifiers", "--window", window, shortcut)
                 time.sleep(0.25)
 
+            def mouse(x, y):
+                run("xdotool", "mousemove", "--window", window, str(x), str(y))
+                time.sleep(0.15)
+
+            def drag(start, destination, *, modifiers=False, snapshot=None):
+                mouse(*start)
+                if modifiers:
+                    run("xdotool", "keydown", "ctrl", "keydown", "alt")
+                run("xdotool", "mousedown", "1")
+                mouse(*destination)
+                if snapshot:
+                    capture(snapshot)
+                run("xdotool", "mouseup", "1")
+                if modifiers:
+                    run("xdotool", "keyup", "alt", "keyup", "ctrl")
+
             wait_until(lambda: enters(0), "initial client focus")
-            key("ctrl+alt+t")
-            key(launch_key)
-            wait_until(lambda: enters(1) and focus_count(0, False), "new tab focus")
-            first_enters = enters(0)
-            key("ctrl+alt+Page_Up")
-            wait_until(lambda: enters(0) > first_enters and focus_count(1, False), "previous tab focus")
-            second_enters = enters(1)
-            key("ctrl+alt+Page_Down")
-            wait_until(lambda: enters(1) > second_enters, "next tab focus")
-            key("ctrl+alt+h")
-            key(launch_key)
-            wait_until(lambda: enters(2), "split inside tab focus")
-            second_enters = enters(1)
-            hidden_enters = enters(0)
-            key("ctrl+alt+Left")
-            wait_until(lambda: enters(1) > second_enters, "directional focus inside split tab")
-            if enters(0) != hidden_enters:
-                raise RuntimeError("Directional navigation focused a hidden tab")
             display_width, display_height = map(int, run("xdotool", "getdisplaygeometry").split())
             # Keep the whole window inside Xvfb so pointer coordinates cannot be clamped.
             width, height = min(801, display_width - 20), min(601, display_height - 20)
@@ -181,11 +179,44 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             wait_until(lambda: f"WIDTH={width}" in run("xdotool", "getwindowgeometry", "--shell", window)
                        and f"HEIGHT={height}" in run("xdotool", "getwindowgeometry", "--shell", window),
                        "compositor resize")
-            # Resize a real split, then ensure fullscreen restores that exact size.
             appearance = tomllib.loads(local_config.read_text()).get("appearance", {})
             margin = appearance.get("margin", 16)
             gap = appearance.get("gap", 16)
             border = appearance.get("border_width", 2)
+            key(launch_key)
+            wait_until(lambda: enters(1) and focus_count(0, False), "new horizontal tile focus")
+            half_width = (width - 2 * margin - gap) // 2 - 2 * border
+            wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
+                       "new window uses configured horizontal placement")
+            # Tabbing is created by docking the right window in the left tile's center.
+            drag((width - 100, height // 2), (width // 4, height // 2),
+                 modifiers=True, snapshot="combine-preview")
+            wait_until(lambda: client_size(1) and client_size(1)[0] == width - 2 * margin - 2 * border,
+                       "center drop combines windows as tabs")
+            # Tear an active tab out at its content edge, then combine it again.
+            drag((margin + 150, margin + 10), (width - margin - 5, height // 2),
+                 snapshot="tile-right-preview")
+            wait_until(lambda: client_size(0) and client_size(0)[0] == half_width
+                       and client_size(1) and client_size(1)[0] < width - 2 * margin - 2 * border,
+                       "edge drop tears tab out into a tile")
+            drag((width - 100, height // 2), (width // 4, height // 2), modifiers=True)
+            wait_until(lambda: client_size(1) and client_size(1)[0] == width - 2 * margin - 2 * border,
+                       "center drop combines the tiles again")
+            first_enters = enters(0)
+            key("ctrl+alt+Page_Up")
+            wait_until(lambda: enters(0) > first_enters and focus_count(1, False), "previous tab focus")
+            second_enters = enters(1)
+            key("ctrl+alt+Page_Down")
+            wait_until(lambda: enters(1) > second_enters, "next tab focus")
+            key(launch_key)
+            wait_until(lambda: enters(2), "new window splits focused leaf inside tab")
+            second_enters = enters(1)
+            hidden_enters = enters(0)
+            key("ctrl+alt+Left")
+            wait_until(lambda: enters(1) > second_enters, "directional focus inside split tab")
+            if enters(0) != hidden_enters:
+                raise RuntimeError("Directional navigation focused a hidden tab")
+            # Resize a real split, then ensure fullscreen restores that exact size.
             expected_width = (width - 2 * margin - gap) // 2 - 2 * border
             original_size = wait_until(lambda: client_size(1) if client_size(1)
                                       and client_size(1)[0] == expected_width else None,
@@ -202,10 +233,6 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             wait_until(lambda: client_size(1) == grown_size, "fullscreen restores split proportion")
             key("ctrl+alt+Page_Up")
             wait_until(lambda: enters(0) > hidden_enters, "restore first tab after resize")
-
-            def mouse(x, y):
-                run("xdotool", "mousemove", "--window", window, str(x), str(y))
-                time.sleep(0.15)
 
             def click_tab(x, index):
                 before = enters(index)
@@ -278,11 +305,42 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             key("super+F12")
             wait_until(lambda: enters(3), "launch with reloaded shortcut")
             capture("reloaded-appearance")
+            valid_config = local_config.read_text()
             local_config.write_text('[appearance]\ngap = -1\n')
             key("ctrl+alt+r")
             wait_until(lambda: "Configuration reload rejected" in compositor_log.read_text(), "invalid reload rejection")
             key("super+F12")
             wait_until(lambda: enters(4), "invalid reload preserves active shortcut")
+            # Changing placement only affects subsequently created windows.
+            prior = wait_until(lambda: client_size(4), "fourth client size")
+            reloads = compositor_log.read_text().count("Configuration reloaded")
+            local_config.write_text(valid_config + '[layout]\nnew_window = "vertical"\n')
+            key("ctrl+alt+r")
+            wait_until(lambda: compositor_log.read_text().count("Configuration reloaded") > reloads,
+                       "placement configuration reload")
+            if client_size(4) != prior:
+                raise RuntimeError("Changing new-window placement rearranged existing tiles")
+            key("super+F12")
+            wait_until(lambda: enters(5), "vertical placement launch focus")
+            wait_until(lambda: client_size(4) and client_size(4)[0] == prior[0]
+                       and client_size(4)[1] < prior[1] and client_size(5)
+                       and client_size(5)[0] == prior[0], "new window uses vertical placement")
+            capture("vertical-placement")
+            # A hidden tab header still leaves the active window draggable out.
+            prior_fifth = wait_until(lambda: client_size(5), "fifth client size")
+            reloads = compositor_log.read_text().count("Configuration reloaded")
+            local_config.write_text(local_config.read_text().replace("tab_height = 36", "tab_height = 0"))
+            key("ctrl+alt+r")
+            wait_until(lambda: compositor_log.read_text().count("Configuration reloaded") > reloads,
+                       "hidden tab header reload")
+            grown_fifth = wait_until(lambda: client_size(5) if client_size(5)
+                                     and client_size(5)[1] > prior_fifth[1] else None,
+                                     "hidden header returns space to clients")
+            x = width - 28 - 6 - grown_fifth[0] // 2
+            y = height - 28 - 6 - grown_fifth[1] // 2
+            drag((x, y), (x, height - 28 - 2), modifiers=True, snapshot="hidden-header-tear-out")
+            wait_until(lambda: client_size(5) and client_size(5)[0] == width - 2 * 28 - 2 * 6,
+                       "window tears out below group with hidden tab header")
             close_window(window)
             returncode = process.wait(timeout=8)
             if returncode:
@@ -357,9 +415,9 @@ def main():
         remapped.write_text('[keybindings]\nlaunch = "Super+Return"\n[appearance]\nmargin = 24\ngap = 12\n')
         results.append(smoke(arguments.binary.resolve(), remapped, "super+Return", directory / "remapped", arguments.screenshots))
         print(json.dumps({"result": "passed", "scenarios": results, "checks": [
-            "tab creation and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
+            "horizontal and vertical configured new-window placement", "drag-created tabs and cycling", "splits inside tabs", "hidden tabs excluded from directional focus",
             "split proportion resizing", "fullscreen and layout restoration",
-            "clickable tabs", "window drag into tabs", "plain border and native titlebar dragging", "bidirectional tab reordering and drag cancellation",
+            "clickable tabs", "tear-out with hidden tab headers", "center docking into tabs and edge tear-out into tiles", "plain border and native titlebar dragging", "bidirectional tab reordering and drag cancellation",
             "resize and tab restoration", "remapped launch binding", "valid and invalid configuration reload",
             "clean compositor and client shutdown"]}, indent=2))
 

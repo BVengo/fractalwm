@@ -24,11 +24,8 @@ cargo run --locked
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+Alt+H | Place the next window to the right of the focused window |
-| Ctrl+Alt+V | Place the next window below the focused window |
 | Ctrl+Alt+Enter | Launch another instance of the configured application |
 | Ctrl+Alt+Arrow keys | Focus the nearest tile in that direction |
-| Ctrl+Alt+T | Place the next window in a tab beside the focused window |
 | Ctrl+Alt+Page Down / Page Up | Switch to the next / previous tab |
 | Ctrl+Alt+R | Reload configuration |
 | Ctrl+Alt+Shift+Arrow keys | Grow the focused tile toward a split boundary |
@@ -43,27 +40,32 @@ Focus navigation follows the tile geometry, preferring windows aligned with the
 current tile. It stops at the layout's edges. If no window is focused, an arrow
 shortcut selects the first visible tile.
 
-Tab insertion stays selected until another insertion mode is chosen with H or V.
-Launch another window with Ctrl+Alt+Enter after selecting a mode. Tabs can contain
-split layouts, and tab switching wraps within the nearest enclosing tab group.
-Inactive tabs are hidden and do not receive keyboard or pointer input. Click a
-visible tab bar to select a tab. Tabs use the actual window title, preserving
-case and Unicode, and size to their titles from the left edge. Long titles are
-ellipsized and tabs shrink when their bar fills. Drag a tab to move its entire
-contents, including nested splits. Drag a window’s title bar or border to move
-just that window; Ctrl+Alt+drag inside its content area works too. Drop near a
-tile's edge to split it, or in its center/on a tab to combine into tabs. A drop
-preview shows the destination; release outside a tile cancels the move.
+New windows always split the focused tile using the configured placement policy.
+Horizontal placement puts the new window beside it; vertical placement puts the
+new window below it. Move windows afterward by dragging their title bar or border,
+or by holding Ctrl+Alt while dragging inside the content area.
+
+Drag into the center of another tile to **combine as tabs**, or toward its left,
+right, top, or bottom edge to **tile beside it**. A labeled drop preview shows the
+operation before release. Drop on an existing tab bar to join that group. To take
+a tab out of its group, drag it toward an edge of its content region. Escape or a
+drop outside the layout cancels the move.
+
+Tabs can contain split layouts, and tab switching wraps within the nearest
+enclosing tab group. Inactive tabs are hidden and do not receive keyboard or
+pointer input. Click a tab to select it; drag a tab to move its entire contents,
+including nested splits. Tabs use the actual window title, preserve case and
+Unicode, and size to their titles from the left edge. Long titles are ellipsized
+and tabs shrink when their bar fills.
 
 Split resizing changes the nearest boundary in the chosen direction by five
 percentage points, with limits to keep both sides usable. Fullscreen fills the
 output and preserves the layout underneath; toggling it off restores that layout.
 Focusing another window also leaves fullscreen.
 
-Dragging works in the nested compositor window. Arrange at least two windows or
-tabs to have a destination: drop near a tile’s edge to create a split or in its
-center to create tabs. A host desktop can intercept modifier gestures before
-FractalWM receives them; title-bar, border, and tab dragging need no modifiers.
+Dragging works in the nested compositor window. A host desktop can intercept
+modifier gestures before FractalWM receives them; title-bar, border, and tab
+dragging need no modifiers.
 
 ### Configuration
 
@@ -75,6 +77,17 @@ A missing default file uses built-in defaults. For development, use the checked-
 ```sh
 cargo run --locked -- --config ./config.example.toml
 ```
+
+Configure placement once in the TOML file:
+
+```toml
+[layout]
+new_window = "horizontal" # or "vertical"
+```
+
+Reloading placement affects future windows and preserves the current arrangement.
+The former `split_right`, `split_below`, and `tab_new` shortcuts have been removed;
+remove those entries from older configuration files and use `[layout]` instead.
 
 Appearance settings include independent margins and gaps, border thickness,
 passive/hovered/active border colors, and tab height, padding, and colors. Colors
