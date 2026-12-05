@@ -303,6 +303,11 @@ def smoke(binary, config, launch_key, directory, screenshots=None):
             return {"launch_binding": launch_key, "clients": len(client_logs()),
                     "focus_enters": [enters(index) for index in range(len(client_logs()))], "clean_exit": returncode}
         except Exception:
+            if screenshots:
+                failure = screenshots / f"{directory.name}-failure"
+                failure.mkdir(exist_ok=True)
+                for path in [compositor_log, *client_logs()]:
+                    shutil.copy2(path, failure / path.name)
             print(compositor_log.read_text(), file=sys.stderr)
             for path in client_logs():
                 relevant = [line for line in path.read_text(errors="replace").splitlines()

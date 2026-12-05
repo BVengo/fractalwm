@@ -35,6 +35,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Install compositor build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libegl1-mesa-dev
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libegl1-mesa-dev fonts-dejavu-core
       - name: Run check
         run: ${{ matrix.command }}

@@ -88,13 +88,13 @@ Use stable Rust and development libraries for Wayland, xkbcommon and EGL, plus
 an OpenGL ES capable graphics stack and an installed sans-serif font. On Arch/EndeavourOS:
 
 ```sh
-sudo pacman -S --needed wayland libxkbcommon libglvnd alacritty
+sudo pacman -S --needed wayland libxkbcommon libglvnd alacritty ttf-dejavu
 ```
 
 On Debian/Ubuntu, the build dependencies are:
 
 ```sh
-sudo apt-get install libwayland-dev libxkbcommon-dev libegl1-mesa-dev
+sudo apt-get install libwayland-dev libxkbcommon-dev libegl1-mesa-dev fonts-dejavu-core
 ```
 
 ## Contributing

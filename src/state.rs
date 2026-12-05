@@ -456,7 +456,9 @@ impl Compositor {
             return None;
         }
         self.space.elements().rev().find_map(|window| {
-            let location = self.space.element_location(window)?;
+            // Space maps the window geometry; Wayland surfaces use the render
+            // origin. Client decorations can place that origin inside the tile.
+            let location = self.space.element_location(window)? - window.geometry().loc;
             let in_content = scene.windows.iter().any(|tile| {
                 tile.window == *window && crate::decorations::contains(tile.content, position)
             });
