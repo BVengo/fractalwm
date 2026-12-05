@@ -5,6 +5,7 @@ mod input;
 mod interaction;
 mod launcher;
 mod state;
+mod text;
 mod winit;
 
 use launcher::LaunchCommand;
