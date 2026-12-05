@@ -17,6 +17,57 @@ pub enum SplitDirection {
     Below,
 }
 
+/// A direction for spatial focus navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl FocusDirection {
+    fn rank(self, from: Rect, to: Rect) -> Option<(bool, i64, i64)> {
+        let (start, end, cross_start, cross_end) = match self {
+            Self::Left | Self::Right => (
+                i64::from(from.x),
+                i64::from(from.x) + i64::from(from.width),
+                i64::from(from.y),
+                i64::from(from.y) + i64::from(from.height),
+            ),
+            Self::Up | Self::Down => (
+                i64::from(from.y),
+                i64::from(from.y) + i64::from(from.height),
+                i64::from(from.x),
+                i64::from(from.x) + i64::from(from.width),
+            ),
+        };
+        let (other_start, other_end, other_cross_start, other_cross_end) = match self {
+            Self::Left | Self::Right => (
+                i64::from(to.x),
+                i64::from(to.x) + i64::from(to.width),
+                i64::from(to.y),
+                i64::from(to.y) + i64::from(to.height),
+            ),
+            Self::Up | Self::Down => (
+                i64::from(to.y),
+                i64::from(to.y) + i64::from(to.height),
+                i64::from(to.x),
+                i64::from(to.x) + i64::from(to.width),
+            ),
+        };
+        let distance = match self {
+            Self::Left | Self::Up if other_end <= start => start - other_end,
+            Self::Right | Self::Down if other_start >= end => other_start - end,
+            _ => return None,
+        };
+        let overlaps = cross_start < other_cross_end && other_cross_start < cross_end;
+        let cross_distance = (cross_start + cross_end - other_cross_start - other_cross_end).abs();
+
+        Some((!overlaps, distance, cross_distance))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Node<T> {
     Window(T),
@@ -73,6 +124,35 @@ impl<T: Clone + PartialEq> Layout<T> {
         }
 
         windows
+    }
+
+    /// Find a visible window in the given direction without changing the layout.
+    /// Prefer tiles overlapping the current tile's perpendicular span, then the
+    /// nearest edge and center. Equal ranks follow tree order; edges do not wrap.
+    /// With no visible target, select the first visible window.
+    pub fn neighbor(
+        &self,
+        target: Option<&T>,
+        direction: FocusDirection,
+        width: i32,
+        height: i32,
+        margin: i32,
+    ) -> Option<T> {
+        let rectangles: Vec<_> = self
+            .rectangles(width, height, margin)
+            .into_iter()
+            .filter(|(_, rect)| rect.width > 0 && rect.height > 0)
+            .collect();
+        let Some((_, from)) = rectangles.iter().find(|(window, _)| Some(window) == target) else {
+            return rectangles.first().map(|(window, _)| window.clone());
+        };
+
+        rectangles
+            .iter()
+            .filter(|(window, _)| Some(window) != target)
+            .filter_map(|(window, rect)| direction.rank(*from, *rect).map(|rank| (window, rank)))
+            .min_by_key(|(_, rank)| *rank)
+            .map(|(window, _)| window.clone())
     }
 
     /// Compute rectangles within the output, shrinking margins and gaps as needed.
@@ -250,6 +330,73 @@ mod tests {
         layout.insert(2, Some(&1), SplitDirection::Right);
         layout.insert(3, Some(&2), SplitDirection::Below);
         layout
+    }
+
+    #[test]
+    fn directional_focus_follows_nested_geometry_without_wrapping() {
+        let layout = nested_layout();
+        let neighbor = |target, direction| layout.neighbor(Some(&target), direction, 1280, 800, 16);
+        assert_eq!(neighbor(1, FocusDirection::Right), Some(2));
+        assert_eq!(neighbor(2, FocusDirection::Down), Some(3));
+        assert_eq!(neighbor(3, FocusDirection::Up), Some(2));
+        assert_eq!(neighbor(2, FocusDirection::Left), Some(1));
+        assert_eq!(neighbor(3, FocusDirection::Left), Some(1));
+        assert_eq!(neighbor(1, FocusDirection::Left), None);
+        assert_eq!(neighbor(2, FocusDirection::Right), None);
+        assert_eq!(neighbor(2, FocusDirection::Up), None);
+        assert_eq!(neighbor(3, FocusDirection::Down), None);
+        assert_eq!(layout.windows(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn focus_prefers_aligned_tiles_and_tracks_resizing_and_removal() {
+        let mut layout = nested_layout();
+        layout.insert(4, Some(&1), SplitDirection::Below);
+        for (width, height) in [(1280, 800), (801, 601), (2, 2)] {
+            assert_eq!(
+                layout.neighbor(Some(&4), FocusDirection::Right, width, height, 16),
+                Some(3)
+            );
+            assert_eq!(
+                layout.neighbor(Some(&2), FocusDirection::Left, width, height, 16),
+                Some(1)
+            );
+        }
+        layout.remove(&3);
+        assert_eq!(
+            layout.neighbor(Some(&4), FocusDirection::Right, 1280, 800, 16),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn focus_recovers_from_missing_targets_and_skips_hidden_tiles() {
+        let layout = nested_layout();
+        assert_eq!(
+            layout.neighbor(None, FocusDirection::Left, 1280, 800, 16),
+            Some(1)
+        );
+        assert_eq!(
+            layout.neighbor(Some(&99), FocusDirection::Down, 1280, 800, 16),
+            Some(1)
+        );
+        assert_eq!(
+            layout.neighbor(Some(&1), FocusDirection::Right, 1, 1, 16),
+            Some(3)
+        );
+        assert_eq!(
+            layout.neighbor(Some(&3), FocusDirection::Left, 1, 1, 16),
+            None
+        );
+        assert_eq!(layout.neighbor(None, FocusDirection::Right, 0, 0, 16), None);
+        assert_eq!(
+            Layout::<u8>::default().neighbor(None, FocusDirection::Right, 100, 100, 16),
+            None
+        );
+        assert_eq!(
+            layout.neighbor(Some(&1), FocusDirection::Right, i32::MAX, i32::MAX, 16),
+            Some(3)
+        );
     }
 
     #[test]

@@ -27,7 +27,12 @@ cargo run --locked
 | Ctrl+Alt+H | Place the next window to the right of the focused window |
 | Ctrl+Alt+V | Place the next window below the focused window |
 | Ctrl+Alt+Enter | Launch another instance of the configured application |
+| Ctrl+Alt+Arrow keys | Focus the nearest tile in that direction |
 
+
+Focus navigation follows the tile geometry, preferring windows aligned with the
+current tile. It stops at the layout's edges. If no window is focused, an arrow
+shortcut selects the first visible tile.
 
 ### Build requirements
 

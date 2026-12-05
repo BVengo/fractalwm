@@ -12,11 +12,12 @@ use smithay::{
 };
 
 use crate::state::Compositor;
-use fractal_core::SplitDirection;
+use fractal_core::{FocusDirection, SplitDirection};
 
 enum Shortcut {
     Split(SplitDirection),
     Launch,
+    Focus(FocusDirection),
 }
 
 impl Compositor {
@@ -63,6 +64,10 @@ impl Compositor {
                             Keysym::h | Keysym::H => Shortcut::Split(SplitDirection::Right),
                             Keysym::v | Keysym::V => Shortcut::Split(SplitDirection::Below),
                             Keysym::Return => Shortcut::Launch,
+                            Keysym::Left => Shortcut::Focus(FocusDirection::Left),
+                            Keysym::Right => Shortcut::Focus(FocusDirection::Right),
+                            Keysym::Up => Shortcut::Focus(FocusDirection::Up),
+                            Keysym::Down => Shortcut::Focus(FocusDirection::Down),
                             _ => return FilterResult::Forward,
                         };
 
@@ -82,6 +87,7 @@ impl Compositor {
                             tracing::warn!(%error, "Could not launch application");
                         }
                     }
+                    Some(Shortcut::Focus(direction)) => self.focus_direction(direction, serial),
                     None => {}
                 }
             }

@@ -28,7 +28,7 @@ use crate::{
     CalloopData,
     launcher::{LaunchCommand, Launcher},
 };
-use fractal_core::{Layout, SplitDirection};
+use fractal_core::{FocusDirection, Layout, SplitDirection};
 use smithay::input::keyboard::Keycode;
 
 pub struct Compositor {
@@ -203,16 +203,41 @@ impl Compositor {
         self.launcher.launch(&self.socket_name)
     }
 
-    pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
+    fn focused_window(&self) -> Option<Window> {
         let focused_surface = self
             .seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus());
-        let focused_window = self.layout.windows().into_iter().find(|window| {
+        self.layout.windows().into_iter().find(|window| {
             window
                 .toplevel()
                 .is_some_and(|toplevel| Some(toplevel.wl_surface()) == focused_surface.as_ref())
-        });
+        })
+    }
+
+    pub(crate) fn focus_direction(&mut self, direction: FocusDirection, serial: Serial) {
+        let Some(geometry) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|output| self.space.output_geometry(output))
+        else {
+            return;
+        };
+        let focused_window = self.focused_window();
+        if let Some(window) = self.layout.neighbor(
+            focused_window.as_ref(),
+            direction,
+            geometry.size.w,
+            geometry.size.h,
+            16,
+        ) {
+            self.focus_window(Some(&window), serial);
+        }
+    }
+
+    pub(crate) fn add_window(&mut self, surface: ToplevelSurface) {
+        let focused_window = self.focused_window();
         let window = Window::new_wayland_window(surface);
 
         self.layout.insert(
