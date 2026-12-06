@@ -134,7 +134,7 @@ def foreign_focus_window():
         x11.XCloseDisplay(display)
 
 
-def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_layout=False):
+def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_layout=False, interaction_only=False):
     directory.mkdir(mode=0o700)
     local_config = directory / "config.toml"
     local_config.write_text(config.read_text())
@@ -241,6 +241,83 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
             half_width = (width - 2 * margin - gap) // 2 - 2 * border
             wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
                        "new window uses configured horizontal placement")
+            if interaction_only:
+                tab_height = appearance.get("tab_height", 28)
+                bar_y = margin + tab_height // 2
+                original_sizes = (client_size(0), client_size(1))
+                for scaling in (False, True):
+                    mouse(width // 2, height // 2)
+                    hold_modifiers(True)
+                    if scaling:
+                        run("xdotool", "keydown", "shift")
+                    run("xdotool", "mousedown", "2")
+                    mouse(width // 2 + 60, height // 2 - 60)
+                    if (client_size(0), client_size(1)) != original_sizes:
+                        raise RuntimeError("Camera gesture reconfigured client content during motion")
+                    key("Escape")
+                    run("xdotool", "mouseup", "2")
+                    if scaling:
+                        run("xdotool", "keyup", "shift")
+                    hold_modifiers(False)
+                    wait_until(lambda: (client_size(0), client_size(1)) == original_sizes,
+                               "camera gesture cancellation restores view and content sizes")
+                key(launch_key)
+                wait_until(lambda: enters(2), "third client for indexed insertion")
+                drag((width - margin - 50, height // 2), (width // 4, height // 2), modifiers=True, snapshot="initial-tab-merge")
+                capture("initial-tab-merge-released")
+                wait_until(lambda: client_size(2) and abs(client_size(2)[0] - half_width) <= 1,
+                           "left tab group alongside a standalone window")
+                drag((3 * width // 4, height // 2), (margin + 110, bar_y),
+                     modifiers=True, snapshot="indexed-tab-insertion")
+                wait_until(lambda: client_size(1) and client_size(1)[0] == width - 2 * margin - 2 * border,
+                           "external window joins tab bar")
+                previous = enters(2)
+                key("ctrl+alt+Page_Down")
+                wait_until(lambda: enters(2) > previous, "external tab inserted before the pointed tab")
+                previous = enters(0)
+                key("ctrl+alt+Page_Down")
+                wait_until(lambda: enters(0) > previous, "tab sequence wraps to its first member")
+                previous = enters(0)
+                mouse(margin + 150, bar_y)
+                run("xdotool", "mousedown", "1")
+                mouse(width - margin - 5, height // 2)
+                key("Escape")
+                run("xdotool", "mouseup", "1")
+                wait_until(lambda: enters(0) > previous, "cancelled inactive-tab drag restores prior focus")
+                previous = enters(1)
+                key("ctrl+alt+Page_Down")
+                wait_until(lambda: enters(1) > previous, "cancelled inactive-tab drag restores order")
+                key("ctrl+alt+Page_Up")
+                key(launch_key)
+                wait_until(lambda: enters(3), "standalone destination for whole-group move")
+                drag((3 * width // 4, height // 2), (width - 3, height // 2), modifiers=True)
+                wait_until(lambda: client_size(3) and abs(client_size(3)[0] - half_width) <= 1,
+                           "new client docks outside tab group")
+                drag((width // 2, height // 2), (3 * width // 4, height // 2))
+                drag((margin + 330, bar_y), (width - margin - 40, height // 2),
+                     snapshot="whole-bar-group-move")
+                previous = enters(3)
+                mouse(margin + 30, bar_y)
+                run("xdotool", "click", "1")
+                wait_until(lambda: enters(3) > previous and client_size(3)[0] == width - 2 * margin - 2 * border,
+                           "empty tab-bar drag moves the entire group into destination")
+                previous = enters(0)
+                mouse(margin + 150, bar_y)
+                run("xdotool", "click", "1")
+                wait_until(lambda: enters(0) > previous, "moved group retains first tab")
+                previous = enters(1)
+                key("ctrl+alt+Page_Down")
+                wait_until(lambda: enters(1) > previous, "moved group retains second tab")
+                previous = enters(2)
+                key("ctrl+alt+Page_Down")
+                wait_until(lambda: enters(2) > previous, "moved group retains third tab")
+                close_window(window)
+                returncode = process.wait(timeout=8)
+                if returncode:
+                    raise RuntimeError(f"Compositor exit code: {returncode}")
+                return {"input_modifier": input_modifier, "clients": len(client_logs()),
+                        "indexed_tab_insertion": True, "whole_group_drag": True,
+                        "inactive_tab_cancel_restores_focus": True, "clean_exit": returncode}
             if reference_layout:
                 # Check the weighted TypeScript layout rules with real clients.
                 key(launch_key)
@@ -328,6 +405,20 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
                 key(zoom_out_key)
                 wait_until(lambda: (client_size(0), client_size(1)) == split_sizes,
                            f"{zoom_out_key} restores both panel sizes")
+            key("ctrl+alt+Home")
+            wait_until(lambda: client_size(1) == full_tile, "maximize focused panel")
+            key("ctrl+alt+Home")
+            wait_until(lambda: (client_size(0), client_size(1)) == split_sizes,
+                       "repeating maximize restores its exact prior framing")
+            key("ctrl+alt+Home")
+            wait_until(lambda: client_size(1) == full_tile, "maximize before overview toggle")
+            key("ctrl+alt+space")
+            wait_until(lambda: (client_size(0), client_size(1)) == split_sizes, "overview shows complete layout")
+            key("ctrl+alt+space")
+            wait_until(lambda: client_size(1) == full_tile, "overview toggles back to prior framing")
+            key("ctrl+alt+space")
+            wait_until(lambda: (client_size(0), client_size(1)) == split_sizes,
+                       "overview returns to complete layout again")
             # Camera framing changes client geometry without editing the tree.
             key("ctrl+alt+Home")
             wait_until(lambda: client_size(1) == full_tile, "frame focused panel")
@@ -352,6 +443,12 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
                 run("xdotool", "mouseup", "3")
                 hold_modifiers(False)
 
+            select_region((margin + 5, margin + 5), (margin + 105, height - margin - 5))
+            wait_until(lambda: client_size(0) == full_tile,
+                       "narrow rectangle chooses spatial target without containing its centre")
+            key("ctrl+alt+space")
+            wait_until(lambda: client_size(0) and client_size(0)[0] == half_width,
+                       "overview restores layout after narrow rectangle")
             select_region((margin + 5, margin + 5), (width // 2 - gap, height - margin - 5))
             wait_until(lambda: client_size(0) == full_tile, "rectangle frames selected panel")
             capture("region-framed")
@@ -695,6 +792,8 @@ def main():
     parser.add_argument("--screenshots", type=Path, help="save review screenshots (requires ImageMagick import)")
     parser.add_argument("--reference-layout-only", action="store_true",
                         help="only run weighted-column reference parity scenarios")
+    parser.add_argument("--interaction-only", action="store_true",
+                        help="only run indexed tab insertion, group dragging, and cancellation")
     parser.add_argument("--client", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.client:
@@ -713,6 +812,13 @@ def main():
         parser.error("build the compositor first with cargo build --locked")
     with tempfile.TemporaryDirectory(prefix="fractalwm-smoke-") as temporary:
         directory = Path(temporary)
+        if arguments.interaction_only:
+            results = [smoke(arguments.binary.resolve(), config, "ctrl+alt+Return", directory / name,
+                             arguments.screenshots, interaction_only=True)
+                       for name, config in [("interaction-nested", ROOT / "config.nested.toml"),
+                                            ("interaction-meta", ROOT / "config.example.toml")]]
+            print(json.dumps({"result": "passed", "scenarios": results}, indent=2))
+            return
         if arguments.reference_layout_only:
             results = [smoke(arguments.binary.resolve(), config, "ctrl+alt+Return", directory / name,
                              arguments.screenshots, reference_layout=True)
@@ -734,7 +840,8 @@ def main():
             "host focus-loss gesture rollback and modifier recovery",
             "fullscreen and layout restoration",
             "focus-directed keyboard zoom and shifted/keypad +/- aliases",
-            "hierarchical zoom, focused framing, and view history", "rectangle framing and cancellation",
+            "hierarchical zoom, focused framing, and view history", "maximize and overview restoration",
+            "rectangle best-fit framing without contained centres and cancellation",
             "pointer-directed wheel zoom", "keyboard panel movement", "whole-view output-edge docking",
             "multi-panel rectangle framing and nested group zoom",
             "clickable tabs", "tear-out with hidden tab headers", "center docking into tabs and edge tear-out into tiles", "plain border and native titlebar dragging", "bidirectional tab reordering and drag cancellation",

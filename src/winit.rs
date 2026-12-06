@@ -3,12 +3,21 @@ use std::time::Duration;
 
 use smithay::{
     backend::{
-        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
+        renderer::{
+            damage::OutputDamageTracker,
+            element::{
+                Kind, render_elements,
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+                utils::{CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement},
+            },
+            gles::GlesRenderer,
+        },
         winit::{self, WinitEvent, WinitGraphicsBackend},
     },
+    desktop::PopupManager,
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{calloop::EventLoop, winit::window::CursorIcon},
-    utils::Transform,
+    utils::{Rectangle, Transform},
 };
 
 use crate::{
@@ -100,6 +109,7 @@ pub fn init_winit(
                         });
                 }
                 WinitEvent::Redraw => {
+                    state.advance_visuals();
                     if let Err(error) = render_frame(
                         &mut backend,
                         &output,
@@ -113,7 +123,7 @@ pub fn init_winit(
                         return;
                     }
 
-                    for window in state.space.elements() {
+                    for window in state.layout.windows() {
                         window.send_frame(
                             &output,
                             state.start_time.elapsed(),
@@ -141,7 +151,7 @@ pub fn init_winit(
 
 fn render_frame(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
-    output: &Output,
+    _output: &Output,
     state: &Compositor,
     damage_tracker: &mut OutputDamageTracker,
     decorations: &mut DecorationRenderer,
@@ -149,19 +159,86 @@ fn render_frame(
     let damage = {
         let (renderer, mut framebuffer) = backend.bind()?;
 
-        let elements = decorations.elements(state, renderer)?;
-        let result = smithay::desktop::space::render_output::<_, DecorationElement, _, _>(
-            output,
+        let mut elements: Vec<FrameElement> = decorations
+            .elements(state, renderer)?
+            .into_iter()
+            .map(FrameElement::Decoration)
+            .collect();
+        let scene = state.decoration_scene();
+        let output_rect = state.output_rect();
+        let output_crop = Rectangle::new(
+            (output_rect.x, output_rect.y).into(),
+            (output_rect.width, output_rect.height).into(),
+        );
+        let moved = state.dragged_windows();
+        let mut lifted_elements = Vec::new();
+        for tile in scene.windows.iter().rev().filter(|tile| !tile.frame_only) {
+            let mut window_elements = Vec::new();
+            let geometry = tile.window.geometry();
+            let scale = (f64::from(tile.content.width) / f64::from(geometry.size.w.max(1)))
+                .max(f64::from(tile.content.height) / f64::from(geometry.size.h.max(1)));
+            let origin = (
+                (f64::from(tile.content.x) - f64::from(geometry.loc.x) * scale).round() as i32,
+                (f64::from(tile.content.y) - f64::from(geometry.loc.y) * scale).round() as i32,
+            );
+            let Some(toplevel) = tile.window.toplevel() else {
+                continue;
+            };
+            let transform = |element| {
+                RelocateRenderElement::from_element(
+                    RescaleRenderElement::from_element(element, (0, 0).into(), scale),
+                    origin,
+                    Relocate::Relative,
+                )
+            };
+            for (popup, offset) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                let location = geometry.loc + offset - popup.geometry().loc;
+                let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        popup.wl_surface(),
+                        location.to_physical_precise_round(1.0),
+                        1.0,
+                        1.0,
+                        Kind::Unspecified,
+                    );
+                window_elements.extend(surfaces.into_iter().filter_map(|element| {
+                    CropRenderElement::from_element(transform(element), 1.0, output_crop)
+                        .map(FrameElement::Surface)
+                }));
+            }
+            let content_crop = Rectangle::new(
+                (tile.content.x, tile.content.y).into(),
+                (tile.content.width, tile.content.height).into(),
+            );
+            if let Some(crop) = output_crop.intersection(content_crop) {
+                let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        toplevel.wl_surface(),
+                        (0, 0),
+                        1.0,
+                        1.0,
+                        Kind::Unspecified,
+                    );
+                window_elements.extend(surfaces.into_iter().filter_map(|element| {
+                    CropRenderElement::from_element(transform(element), 1.0, crop)
+                        .map(FrameElement::Surface)
+                }));
+            }
+            if moved.contains(&tile.window) {
+                lifted_elements.extend(window_elements);
+            } else {
+                elements.extend(window_elements);
+            }
+        }
+        lifted_elements.extend(elements);
+        let elements = lifted_elements;
+        let result = damage_tracker.render_output(
             renderer,
             &mut framebuffer,
-            1.0,
-            // GlesRenderer makes the EGL surface current during rendering, so
-            // querying buffer age before this call can fail with EGL_BAD_SURFACE.
-            // Use age zero to repaint the full output whenever the scene changes.
             0,
-            [&state.space],
             &elements,
-            damage_tracker,
             state.config.appearance.background,
         )?;
 
@@ -173,4 +250,10 @@ fn render_frame(
     }
 
     Ok(())
+}
+
+render_elements! {
+    FrameElement<=GlesRenderer>;
+    Decoration=DecorationElement,
+    Surface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
 }

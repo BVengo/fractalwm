@@ -1,8 +1,9 @@
 // Adapted from Smithay 0.7.0 Smallvil. See LICENSES/Smithay-MIT.txt.
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureEndEvent,
+        GesturePinchUpdateEvent, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
+        PointerAxisEvent, PointerButtonEvent,
     },
     input::{
         keyboard::{FilterResult, Keysym},
@@ -13,6 +14,7 @@ use smithay::{
 
 use crate::{config::Action, state::Compositor};
 use fractal_core::FocusDirection;
+use smithay::backend::input::TouchEvent;
 
 impl Compositor {
     /// The host may take focus while keys/buttons are held, then consume their
@@ -22,6 +24,9 @@ impl Compositor {
         self.cancel_region_selection();
         self.cancel_seam_drag();
         let serial = SERIAL_COUNTER.next_serial();
+        if self.camera.gesture.is_some() || self.camera.wheel_deadline.is_some() {
+            self.finish_camera_gesture(true, serial);
+        }
         let time = self.start_time.elapsed().as_millis() as u32;
         if let Some(pointer) = self.seat.get_pointer() {
             for button in self.held_buttons.clone() {
@@ -58,6 +63,7 @@ impl Compositor {
         }
         self.intercepted_keys.clear();
         self.zoom_scroll.reset();
+        self.camera.touches.clear();
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -95,12 +101,19 @@ impl Compositor {
 
                         if (state.pointer_drag.is_some()
                             || state.region_selection.is_some()
-                            || state.seam_drag.is_some())
+                            || state.seam_drag.is_some()
+                            || state.camera.gesture.is_some()
+                            || state.camera.wheel_deadline.is_some())
                             && key.modified_sym() == Keysym::Escape
                         {
                             state.cancel_layout_drag();
                             state.cancel_region_selection();
                             state.cancel_seam_drag();
+                            if state.camera.gesture.is_some()
+                                || state.camera.wheel_deadline.is_some()
+                            {
+                                state.finish_camera_gesture(true, serial);
+                            }
                             state.intercepted_keys.push(keycode);
                             return FilterResult::Intercept(None);
                         }
@@ -116,6 +129,9 @@ impl Compositor {
                         state.cancel_layout_drag();
                         state.cancel_region_selection();
                         state.cancel_seam_drag();
+                        if state.camera.gesture.is_some() || state.camera.wheel_deadline.is_some() {
+                            state.finish_camera_gesture(true, serial);
+                        }
                         state.intercepted_keys.push(keycode);
 
                         FilterResult::Intercept(Some(shortcut))
@@ -165,6 +181,7 @@ impl Compositor {
 
                 let pointer = self.seat.get_pointer().unwrap();
 
+                self.update_camera_drag(pos);
                 self.update_seam_drag(pos);
                 self.update_layout_drag(pos);
                 self.update_region_selection(pos);
@@ -216,6 +233,14 @@ impl Compositor {
                 {
                     if button_state == ButtonState::Released {
                         self.intercepted_buttons.remove(index);
+                        if self
+                            .camera
+                            .gesture
+                            .as_ref()
+                            .is_some_and(|gesture| gesture.button == button)
+                        {
+                            self.finish_camera_gesture(false, serial);
+                        }
                         if button == 0x110 && self.seam_drag.is_some() {
                             self.finish_seam_drag();
                         }
@@ -226,7 +251,15 @@ impl Compositor {
                                 serial,
                                 time: event.time_msec(),
                             });
+                            let moved = self.layout_drag_moved();
                             self.finish_layout_drag(pointer.current_location(), serial);
+                            let double_click = self.double_click_candidate.take();
+                            if moved {
+                                self.last_pointer_click = None;
+                            } else if let Some(window) = double_click {
+                                self.focus_window(Some(&window), serial);
+                                self.frame_focused(serial);
+                            }
                         }
                         if button == 0x111 && self.region_selection.is_some() {
                             self.finish_region_selection(serial);
@@ -237,10 +270,61 @@ impl Compositor {
                 if button_state == ButtonState::Pressed
                     && (self.pointer_drag.is_some()
                         || self.region_selection.is_some()
-                        || self.seam_drag.is_some())
+                        || self.seam_drag.is_some()
+                        || self.camera.gesture.is_some())
                 {
                     self.intercepted_buttons.push(button);
                     return;
+                }
+                if button_state == ButtonState::Pressed && self.begin_camera_drag(button) {
+                    self.intercepted_buttons.push(button);
+                    pointer.motion(
+                        self,
+                        None,
+                        &MotionEvent {
+                            location: pointer.current_location(),
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
+                    pointer.frame(self);
+                    return;
+                }
+                if button == 0x110 && button_state == ButtonState::Pressed && !pointer.is_grabbed()
+                {
+                    let pos = pointer.current_location();
+                    let scene = self.base_decoration_scene();
+                    let candidate = scene
+                        .tabs
+                        .iter()
+                        .find(|tab| crate::decorations::contains(tab.rect, pos))
+                        .map(|tab| tab.representative.clone())
+                        .or_else(|| {
+                            scene
+                                .windows
+                                .iter()
+                                .find(|tile| {
+                                    tile.frame_only && crate::decorations::contains(tile.outer, pos)
+                                })
+                                .map(|tile| tile.window.clone())
+                        });
+                    if let Some(window) = candidate {
+                        let now = self.start_time.elapsed();
+                        if self
+                            .last_pointer_click
+                            .as_ref()
+                            .is_some_and(|(last, previous)| {
+                                *previous == window && now.saturating_sub(*last).as_millis() <= 300
+                            })
+                        {
+                            self.last_pointer_click = None;
+                            self.double_click_candidate = Some(window);
+                        } else {
+                            self.last_pointer_click = Some((now, window));
+                        }
+                    } else {
+                        self.last_pointer_click = None;
+                    }
                 }
                 if button == 0x110
                     && button_state == ButtonState::Pressed
@@ -295,10 +379,14 @@ impl Compositor {
                 }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                    let pos = pointer.current_location();
                     let window = self
-                        .space
-                        .element_under(pointer.current_location())
-                        .map(|(window, _)| window.clone());
+                        .decoration_scene()
+                        .windows
+                        .into_iter()
+                        .rev()
+                        .find(|tile| crate::decorations::contains(tile.outer, pos))
+                        .map(|tile| tile.window);
 
                     self.focus_window(window.as_ref(), serial);
                 };
@@ -326,6 +414,20 @@ impl Compositor {
                     && !self.seat.get_pointer().unwrap().is_grabbed()
                     && !self.seat.get_keyboard().unwrap().is_grabbed()
                 {
+                    if matches!(event.source(), AxisSource::Finger | AxisSource::Continuous) {
+                        let amount = event.amount(Axis::Vertical).unwrap_or(0.0);
+                        let bounds = self.layout_bounds();
+                        let mut camera = self.camera.current;
+                        camera.scale_at(
+                            (-amount / 240.0).exp(),
+                            self.seat.get_pointer().unwrap().current_location(),
+                            bounds,
+                        );
+                        self.camera.jump(camera);
+                        self.camera.wheel_deadline =
+                            Some(self.start_time.elapsed() + std::time::Duration::from_millis(180));
+                        return;
+                    }
                     let amount = event
                         .amount_v120(Axis::Vertical)
                         .map(|amount| amount / 120.0)
@@ -372,6 +474,98 @@ impl Compositor {
                 let pointer = self.seat.get_pointer().unwrap();
                 pointer.axis(self, frame);
                 pointer.frame(self);
+            }
+            InputEvent::TouchDown { event, .. } => {
+                let output = self.output_rect();
+                let point = event.position_transformed((output.width, output.height).into())
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        f64::from(output.x),
+                        f64::from(output.y),
+                    ));
+                self.update_touch_camera(event.slot().into(), point);
+            }
+            InputEvent::TouchMotion { event, .. } => {
+                let output = self.output_rect();
+                let point = event.position_transformed((output.width, output.height).into())
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        f64::from(output.x),
+                        f64::from(output.y),
+                    ));
+                self.update_touch_camera(event.slot().into(), point);
+            }
+            InputEvent::TouchUp { event, .. } => {
+                let slot: i32 = event.slot().into();
+                self.camera.touches.retain(|(id, _)| *id != slot);
+                if self.camera.touches.len() < 2
+                    && self
+                        .camera
+                        .gesture
+                        .as_ref()
+                        .is_some_and(|gesture| gesture.button == 0)
+                {
+                    self.finish_camera_gesture(false, SERIAL_COUNTER.next_serial());
+                }
+            }
+            InputEvent::TouchCancel { .. } => {
+                self.camera.touches.clear();
+                if self
+                    .camera
+                    .gesture
+                    .as_ref()
+                    .is_some_and(|gesture| gesture.button == 0)
+                {
+                    self.finish_camera_gesture(true, SERIAL_COUNTER.next_serial());
+                }
+            }
+            InputEvent::GesturePinchBegin { .. } => {
+                let pointer = self.seat.get_pointer().unwrap();
+                if !pointer.is_grabbed()
+                    && !self.seat.get_keyboard().unwrap().is_grabbed()
+                    && self.pointer_drag.is_none()
+                    && self.region_selection.is_none()
+                    && self.seam_drag.is_none()
+                    && self.fullscreen_window.is_none()
+                {
+                    let point = pointer.current_location();
+                    let initial = self.camera.current;
+                    self.camera.jump(initial);
+                    self.camera.wheel_deadline = None;
+                    self.camera.gesture = Some(crate::camera::CameraGesture {
+                        origin: point,
+                        last: point,
+                        scale: true,
+                        initial,
+                        button: 0,
+                        pinch_scale: 1.0,
+                    });
+                }
+            }
+            InputEvent::GesturePinchUpdate { event, .. } => {
+                let bounds = self.layout_bounds();
+                if let Some(gesture) = &mut self.camera.gesture
+                    && gesture.button == 0
+                {
+                    let scale = event.scale();
+                    self.camera.current.scale_at(
+                        scale / gesture.pinch_scale,
+                        gesture.origin,
+                        bounds,
+                    );
+                    self.camera
+                        .current
+                        .pan(event.delta_x(), event.delta_y(), bounds);
+                    self.camera.target = self.camera.current;
+                    gesture.pinch_scale = scale;
+                }
+            }
+            InputEvent::GesturePinchEnd { event, .. }
+                if self
+                    .camera
+                    .gesture
+                    .as_ref()
+                    .is_some_and(|gesture| gesture.button == 0) =>
+            {
+                self.finish_camera_gesture(event.cancelled(), SERIAL_COUNTER.next_serial());
             }
             _ => {}
         }

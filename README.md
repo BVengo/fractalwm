@@ -38,16 +38,20 @@ FractalWM receives it, so the nested profile avoids those conflicts.
 | Meta+Shift+Arrow keys | Move the nearest horizontal or vertical split seam |
 | Meta+F | Toggle fullscreen for the focused window |
 | Meta+Plus / Minus (also =) | Step into the focused panel’s region / out to its parent |
-| Meta+Home | Frame the focused panel |
-| Meta+Space | Show the complete layout |
+| Meta+Home | Frame the focused panel / restore the previous view |
+| Meta+Space | Toggle overview / restore the previous view |
 | Meta+[ / ] | Go back / forward through views |
 | Meta+mouse wheel | Zoom in toward the pointer / out |
-| Meta+right drag | Select a region and frame its panels |
+| Meta+right drag | Select a region and preview its closest spatial frame |
+| Meta+middle drag | Pan the camera |
+| Meta+Shift+middle drag | Scale around the press point |
 | Meta+H / J / K / L | Reorder left/down/up/right, carrying the panel size |
 | Left drag the gap between panels | Resize that split; Escape restores its starting size |
 | Left drag a window title bar or border | Move the window to another tile |
 | Meta+left drag inside a window | Move a window using its content area |
 | Left click / drag a tab | Select / move that tab and its contents |
+| Left drag empty tab-bar space | Move the complete group |
+| Double click a tab or compact tile | Frame it / restore the previous view |
 | Escape during a drag | Cancel the move or region selection |
 
 
@@ -61,13 +65,18 @@ and keypad + zoom in; minus and keypad - zoom out. Meta+wheel zooms toward the
 panel under the pointer. Framing a panel or a group makes it fill the
 available layout area while keeping the underlying arrangement intact. Zoom out
 to reveal its parent, or show everything to return to the complete desktop. View
-history remembers up to 64 transitions. These views currently reflow real clients
-immediately; animated camera scaling and free panning remain future work.
+history remembers up to 64 transitions. Camera transitions animate the existing layout.
+Content scales during motion rather than receiving a new size every frame. Client
+minimum and maximum sizes constrain content sizing; very small tiles show a compact
+placeholder that remains draggable. Meta+middle drag pans, and adding Shift scales
+around the press point. Modified continuous touchpad scrolling scales around the
+pointer and snaps to a spatial frame after the gesture stops.
 
 Hold Meta (Ctrl+Alt in the nested profile) and drag with the **right mouse button**
-to draw a selection rectangle. Panels whose centers fall inside it fill the view on release, keeping
-their split relationships and proportions. The rectangle has a visible preview;
-Escape cancels it, and an empty selection leaves the view unchanged. New windows
+to draw a selection rectangle. The closest matching panel, group, or contiguous
+sibling range fills the view on release, keeping its spatial relationships and
+proportions. The rectangle and chosen destination both have a visible preview;
+Escape cancels the selection. New windows
 opened in a framed view join that view. Closing or moving windows preserves the
 remaining view using window identities rather than tree positions.
 
@@ -91,8 +100,10 @@ onto the dragged panel itself has no effect.
 Drop into a gap to insert between its neighboring regions; either side of an
 aligned shared edge resolves to the same seam. To dock beside the entire framed
 group, use the output's edge band, `max(gap, 8)` logical pixels wide. Panel edges
-use the reference's 28% band; centers combine as tabs. Previews use the resulting
-layout geometry, and dragging a tab carries its complete nested layout.
+use a 28% band; centers combine as tabs. Targets settle for 150 milliseconds before
+neighbours animate into the proposed layout. The lifted panel follows the pointer and shrinks to a compact card away
+from its original slot. Release commits the current target immediately. Dragging
+a tab carries its complete nested layout.
 
 New windows always split the focused tile using the configured placement policy.
 Horizontal placement puts the new window beside it; vertical placement puts the
@@ -108,21 +119,21 @@ drop outside the layout cancels the move.
 Tabs can contain split layouts, and tab switching wraps within the nearest
 enclosing tab group. Inactive tabs are hidden and do not receive keyboard or
 pointer input. Click a tab to select it; drag a tab to move its entire contents,
-including nested splits. Tabs use the actual window title, preserve case and
+including nested splits. Tabs slide aside as the dragged tab crosses neighbouring
+centres. Drops from another group insert at the pointed position. Dragging empty
+bar space moves the complete group, and cancelling restores the prior selection.
+Tabs use the actual window title, preserve case and
 Unicode, and size to their titles from the left edge. Long titles are ellipsized
 and tabs shrink when their bar fills.
 
 Split resizing moves the nearest visible seam on the chosen axis by five
-percentage points: Left/Up moves it left/up and Right/Down moves it right/down.
-Opposite arrows reverse the same seam, so they can both grow and shrink the
-focused panel. The adjacent pair exchanges space while other sibling shares stay
-fixed; its minimum share follows the reference's boundary model (4% of the group,
-or half the pair when the pair is smaller). At a size limit, further presses stop
-at that seam. Framed views
-only resize seams visible in that view; hidden splits stay unchanged. Dragging
-the gap between panels adjusts just that seam directly; Escape restores its
-starting size. Leaving the nested compositor cancels active gestures and clears
-held input, avoiding stuck modifiers when the outer WM consumes a release.
+percentage points. Opposite arrows reverse the same seam. Divider dragging keeps
+the grab offset and pushes neighbouring dividers when their panels reach their
+minimum sizes, including through nested groups. Panels already pushed remain in
+place when the pointer reverses. Only visible seams can be grabbed, and Escape
+restores the complete layout from before the drag. Client size hints and compact
+layout minimums keep small panels usable; cramped content scales into its tile.
+Leaving the nested compositor cancels active gestures and clears held input.
 
 Fullscreen fills the output and preserves the layout underneath; toggling it off restores that layout.
 Focusing another window also leaves fullscreen.

@@ -41,6 +41,10 @@ pub struct Compositor {
     pub(crate) layout: Layout<Window>,
     pub(crate) fullscreen_window: Option<Window>,
     pub(crate) navigation: crate::navigation::ViewNavigation<Window>,
+    pub(crate) camera: crate::camera::Camera,
+    pub(crate) scene_motion: crate::motion::SceneMotion,
+    pub(crate) last_pointer_click: Option<(std::time::Duration, Window)>,
+    pub(crate) double_click_candidate: Option<Window>,
     pub(crate) region_selection: Option<crate::selection::RegionSelection>,
     pub(crate) zoom_scroll: crate::selection::ZoomScroll,
     pub(crate) config: Config,
@@ -48,6 +52,7 @@ pub struct Compositor {
     pub(crate) intercepted_keys: Vec<Keycode>,
     pub(crate) pointer_drag: Option<crate::interaction::PointerDrag>,
     pub(crate) seam_drag: Option<crate::interaction::SeamDrag>,
+    pub(crate) keyboard_resize: Option<crate::interaction::KeyboardResize>,
     pub(crate) intercepted_buttons: Vec<u32>,
     pub(crate) held_buttons: Vec<u32>,
     launcher: Launcher,
@@ -113,6 +118,10 @@ impl Compositor {
             layout,
             fullscreen_window: None,
             navigation: crate::navigation::ViewNavigation::default(),
+            camera: crate::camera::Camera::default(),
+            scene_motion: crate::motion::SceneMotion::default(),
+            last_pointer_click: None,
+            double_click_candidate: None,
             region_selection: None,
             zoom_scroll: crate::selection::ZoomScroll::default(),
             config,
@@ -120,6 +129,7 @@ impl Compositor {
             intercepted_keys: Vec::new(),
             pointer_drag: None,
             seam_drag: None,
+            keyboard_resize: None,
             intercepted_buttons: Vec::new(),
             held_buttons: Vec::new(),
             launcher: Launcher::new(command),
@@ -178,10 +188,12 @@ impl Compositor {
     /// Apply the recursive layout without depending on Space's stacking order.
     pub fn arrange(&mut self) {
         self.navigation.retain(&self.layout.windows());
+        self.retarget_camera();
         let rectangles: Vec<_> = self
-            .decoration_scene()
+            .target_decoration_scene()
             .windows
             .into_iter()
+            .filter(|tile| crate::decorations::intersects(tile.outer, self.output_rect()))
             .map(|tile| (tile.window, tile.content))
             .collect();
         for window in self.layout.windows() {
@@ -203,8 +215,36 @@ impl Compositor {
                 .map_element(window.clone(), (rect.x, rect.y), false);
 
             let toplevel = window.toplevel().unwrap();
+            let minimum = self
+                .window_minimums()
+                .into_iter()
+                .find(|(candidate, _)| *candidate == window)
+                .map(|(_, m)| m)
+                .unwrap_or((80, 28));
+            let output = self.output_rect();
+            let border = self.config.appearance.border_width * 2;
+            let maximum =
+                smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
+                    states
+                        .cached_state
+                        .get::<smithay::wayland::shell::xdg::SurfaceCachedState>()
+                        .current()
+                        .max_size
+                });
+            let size = crate::sizing::configure_size(
+                (rect.width, rect.height),
+                (minimum.0 - border, minimum.1 - border),
+                (maximum.w, maximum.h),
+                (output.width, output.height),
+            );
+            let freeze = self.pointer_drag.is_some()
+                || self.camera.gesture.is_some()
+                || self.camera.wheel_deadline.is_some();
+            let initial_configure_sent = toplevel.is_initial_configure_sent();
             toplevel.with_pending_state(|state| {
-                state.size = Some((rect.width, rect.height).into());
+                if !freeze || !initial_configure_sent {
+                    state.size = Some(size.into());
+                }
                 for edge in [
                     ToplevelState::TiledLeft,
                     ToplevelState::TiledRight,
@@ -458,15 +498,15 @@ impl Compositor {
     pub fn surface_under(
         &self,
         position: Point<f64, Logical>,
-    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+    ) -> Option<(crate::pointer::PointerSurface, Point<f64, Logical>)> {
         if self.pointer_drag.is_some()
             || self.region_selection.is_some()
             || self.seam_drag.is_some()
+            || self.camera.gesture.is_some()
         {
             return None;
         }
         let scene = self.decoration_scene();
-        // Decorations own their pixels, including while clients still have an old buffer.
         if scene
             .bars
             .iter()
@@ -474,22 +514,42 @@ impl Compositor {
         {
             return None;
         }
-        self.space.elements().rev().find_map(|window| {
-            // Space maps the window geometry; Wayland surfaces use the render
-            // origin. Client decorations can place that origin inside the tile.
-            let location = self.space.element_location(window)? - window.geometry().loc;
-            let in_content = scene.windows.iter().any(|tile| {
-                tile.window == *window && crate::decorations::contains(tile.content, position)
-            });
+        for tile in scene.windows.iter().rev() {
+            if tile.frame_only {
+                continue;
+            }
+            let window = &tile.window;
+            let geometry = window.geometry();
+            let scale = (f64::from(tile.content.width) / f64::from(geometry.size.w.max(1)))
+                .max(f64::from(tile.content.height) / f64::from(geometry.size.h.max(1)));
+            let origin = Point::<f64, Logical>::from((
+                (f64::from(tile.content.x) - f64::from(geometry.loc.x) * scale).round(),
+                (f64::from(tile.content.y) - f64::from(geometry.loc.y) * scale).round(),
+            ));
+            let relative = position - origin;
+            let local = Point::from((relative.x / scale, relative.y / scale));
+            let in_content = crate::decorations::contains(tile.content, position);
             let types = if in_content {
                 WindowSurfaceType::ALL
             } else {
                 WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE
             };
-            window
-                .surface_under(position - location.to_f64(), types)
-                .map(|(surface, offset)| (surface, (offset + location).to_f64()))
-        })
+            if let Some((surface, offset)) = window.surface_under(local, types) {
+                let offset = offset.to_f64();
+                let origin = origin + Point::from((offset.x * scale, offset.y * scale));
+                return Some((
+                    crate::pointer::PointerSurface {
+                        surface,
+                        scale,
+                        root: Some(window.clone()),
+                        offset,
+                        origin,
+                    },
+                    origin,
+                ));
+            }
+        }
+        None
     }
 }
 

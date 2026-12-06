@@ -1,5 +1,10 @@
 //! Recursive layout policy, independent of the compositor and Wayland.
 
+mod framing;
+mod resize;
+pub use framing::FrameTarget;
+pub use resize::LayoutMetrics;
+
 /// A rectangle in compositor logical coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -308,22 +313,8 @@ impl<T: Clone + PartialEq> Layout<T> {
         true
     }
 
-    /// Move exactly the tab child represented by a current scene path.
+    /// Move the complete subtree represented by a current scene path.
     pub fn move_tab_at(&mut self, path: &[usize], target: &T, placement: DropPlacement) -> bool {
-        let Some((&source_index, parent_path)) = path.split_last() else {
-            return false;
-        };
-        let Some(Node::Tabs { children, .. }) =
-            self.root.as_mut().and_then(|root| root.at_mut(parent_path))
-        else {
-            return false;
-        };
-        let Some(source) = children.get(source_index) else {
-            return false;
-        };
-        if source.contains(target) {
-            return false;
-        }
         self.move_path(path, target, placement)
     }
 
@@ -336,50 +327,64 @@ impl<T: Clone + PartialEq> Layout<T> {
         self.move_path_to_tab_group(&source_path, group_path)
     }
 
-    /// Append a complete tab subtree to exactly the addressed tab group.
-    /// Moving a group into itself or one of its descendants is rejected.
+    /// Append a complete subtree to exactly the addressed tab group.
     pub fn move_tab_to_tab_group(&mut self, source_path: &[usize], group_path: &[usize]) -> bool {
-        let Some((_, source_parent)) = source_path.split_last() else {
-            return false;
-        };
-        if !matches!(
-            self.root.as_ref().and_then(|root| root.at(source_parent)),
-            Some(Node::Tabs { .. })
-        ) {
-            return false;
-        }
         self.move_path_to_tab_group(source_path, group_path)
     }
 
-    fn move_path_to_tab_group(&mut self, source_path: &[usize], group_path: &[usize]) -> bool {
+    /// Insert a window at a tab boundary measured before removing the source.
+    pub fn move_window_to_tab_group_at(
+        &mut self,
+        source: &T,
+        group: &[usize],
+        index: usize,
+    ) -> bool {
+        let Some(path) = self.root.as_ref().and_then(|root| root.window_path(source)) else {
+            return false;
+        };
+        self.move_tab_to_tab_group_at(&path, group, index)
+    }
+
+    /// Insert a complete subtree at a tab boundary measured before removal.
+    pub fn move_tab_to_tab_group_at(
+        &mut self,
+        source: &[usize],
+        group: &[usize],
+        index: usize,
+    ) -> bool {
         let Some(root) = &self.root else {
             return false;
         };
-        if root.at(source_path).is_none()
-            || !matches!(root.at(group_path), Some(Node::Tabs { .. }))
-            || group_path.starts_with(source_path)
-        {
+        if source.is_empty() || root.at(source).is_none() || group.starts_with(source) {
             return false;
         }
-        if let Some((&index, parent)) = source_path.split_last()
-            && parent == group_path
+        let Some(Node::Tabs { children, .. }) = root.at(group) else {
+            return false;
+        };
+        let index = index.min(children.len());
+        if let Some((&from, parent)) = source.split_last()
+            && parent == group
         {
+            let to = index - usize::from(from < index);
+            if from == to {
+                return false;
+            }
             let Node::Tabs { children, active } =
-                self.root.as_mut().unwrap().at_mut(group_path).unwrap()
+                self.root.as_mut().unwrap().at_mut(group).unwrap()
             else {
                 unreachable!()
             };
-            let moved = children.remove(index);
+            let moved = children.remove(from);
             let selected = moved.first_visible().clone();
-            children.push(moved);
-            *active = children.len() - 1;
+            children.insert(to, moved);
+            *active = to;
             self.root.as_mut().unwrap().select(&selected);
             return true;
         }
         let mut members = Vec::new();
-        root.at(group_path).unwrap().collect_windows(&mut members);
-        members.retain(|id| !root.at(source_path).unwrap().contains(id));
-        let (remaining, moved) = self.root.take().unwrap().detach(source_path);
+        root.at(group).unwrap().collect_windows(&mut members);
+        members.retain(|id| !root.at(source).unwrap().contains(id));
+        let (remaining, moved) = self.root.take().unwrap().detach(source);
         let mut root = remaining.expect("destination group survives");
         let destination = root.selection_path(&members);
         let selected = moved.first_visible().clone();
@@ -388,11 +393,16 @@ impl<T: Clone + PartialEq> Layout<T> {
         else {
             unreachable!("destination remains a group")
         };
-        children.push(moved);
-        *active = children.len() - 1;
+        let index = index.min(children.len());
+        children.insert(index, moved);
+        *active = index;
         root.select(&selected);
         self.root = Some(root);
         true
+    }
+
+    fn move_path_to_tab_group(&mut self, source_path: &[usize], group_path: &[usize]) -> bool {
+        self.move_tab_to_tab_group_at(source_path, group_path, usize::MAX)
     }
 
     /// Find the nearest enclosing tab group, including groups around hidden
@@ -765,15 +775,6 @@ impl<T: Clone + PartialEq> Layout<T> {
     }
 
     pub fn move_tab_to_seam(&mut self, source: &[usize], group: &[usize], boundary: usize) -> bool {
-        let Some((_, parent)) = source.split_last() else {
-            return false;
-        };
-        if !matches!(
-            self.root.as_ref().and_then(|root| root.at(parent)),
-            Some(Node::Tabs { .. })
-        ) {
-            return false;
-        }
         self.move_path_to_seam(source, group, boundary)
     }
 
@@ -817,6 +818,34 @@ impl<T: Clone + PartialEq> Layout<T> {
         gap: i32,
         tab_height: i32,
     ) -> LayoutScene<T> {
+        self.rectangles_with_minimums(
+            LayoutMetrics {
+                width,
+                height,
+                margin,
+                gap,
+                tab_height,
+            },
+            &self
+                .windows()
+                .into_iter()
+                .map(|id| (id, (1, 1)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    pub fn rectangles_with_minimums(
+        &self,
+        metrics: LayoutMetrics,
+        minimums: &[(T, (i32, i32))],
+    ) -> LayoutScene<T> {
+        let LayoutMetrics {
+            width,
+            height,
+            margin,
+            gap,
+            tab_height,
+        } = metrics;
         let mut scene = LayoutScene {
             windows: Vec::new(),
             tab_bars: Vec::new(),
@@ -827,7 +856,7 @@ impl<T: Clone + PartialEq> Layout<T> {
         };
         let width = width.max(0);
         let height = height.max(0);
-        let (min_width, min_height) = root.minimum_size();
+        let (min_width, min_height) = root.minimum_size_with(minimums, tab_height);
         let margin = margin
             .max(0)
             .min(width.saturating_sub(min_width).max(0) / 2)
@@ -843,6 +872,7 @@ impl<T: Clone + PartialEq> Layout<T> {
             tab_height.max(0),
             &mut scene,
             &mut Vec::new(),
+            minimums,
         );
         scene
     }
@@ -859,19 +889,42 @@ impl<T: Clone + PartialEq> Layout<T> {
         gap: i32,
         tab_height: i32,
     ) -> LayoutScene<T> {
+        self.rectangles_with_minimums_in_view(
+            selection,
+            LayoutMetrics {
+                width,
+                height,
+                margin,
+                gap,
+                tab_height,
+            },
+            &self
+                .windows()
+                .into_iter()
+                .map(|id| (id, (1, 1)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    pub fn rectangles_with_minimums_in_view(
+        &self,
+        selection: &[T],
+        metrics: LayoutMetrics,
+        minimums: &[(T, (i32, i32))],
+    ) -> LayoutScene<T> {
         let Some(root) = &self.root else {
-            return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
+            return self.rectangles_with_minimums(metrics, minimums);
         };
         if selection.is_empty() {
-            return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
+            return self.rectangles_with_minimums(metrics, minimums);
         }
         let Some((filtered, paths)) = root.filtered_view(selection) else {
-            return self.rectangles_with_tabs(width, height, margin, gap, tab_height);
+            return self.rectangles_with_minimums(metrics, minimums);
         };
         let view = Self {
             root: Some(filtered),
         };
-        let mut scene = view.rectangles_with_tabs(width, height, margin, gap, tab_height);
+        let mut scene = view.rectangles_with_minimums(metrics, minimums);
         for bar in &mut scene.tab_bars {
             for tab in &mut bar.tabs {
                 if let Some((_, original)) = paths.iter().find(|(path, _)| *path == tab.path) {
@@ -1021,15 +1074,6 @@ impl<T: Clone + PartialEq> Layout<T> {
         selection: &[T],
         placement: DropPlacement,
     ) -> bool {
-        let Some((_, parent)) = path.split_last() else {
-            return false;
-        };
-        if !matches!(
-            self.root.as_ref().and_then(|root| root.at(parent)),
-            Some(Node::Tabs { .. })
-        ) {
-            return false;
-        }
         self.dock_path(path, selection, placement)
     }
 
@@ -1776,33 +1820,6 @@ impl<T: Clone + PartialEq> Node<T> {
         }
     }
 
-    fn minimum_size(&self) -> (i32, i32) {
-        match self {
-            Self::Window(_) => (1, 1),
-            Self::Tabs { children, active } => children[*active].minimum_size(),
-            Self::Split {
-                direction,
-                first,
-                second,
-                ..
-            } => {
-                let (first_width, first_height) = first.minimum_size();
-                let (second_width, second_height) = second.minimum_size();
-
-                match direction {
-                    SplitDirection::Right => (
-                        first_width.saturating_add(second_width),
-                        first_height.max(second_height),
-                    ),
-                    SplitDirection::Below => (
-                        first_width.max(second_width),
-                        first_height.saturating_add(second_height),
-                    ),
-                }
-            }
-        }
-    }
-
     fn arrange(
         &self,
         bounds: Rect,
@@ -1810,12 +1827,13 @@ impl<T: Clone + PartialEq> Node<T> {
         tab_height: i32,
         scene: &mut LayoutScene<T>,
         path: &mut Vec<usize>,
+        minimums: &[(T, (i32, i32))],
     ) {
         if let Self::Tabs { children, active } = self {
             let height = tab_height.min(
                 bounds
                     .height
-                    .saturating_sub(children[*active].minimum_size().1)
+                    .saturating_sub(children[*active].minimum_size_with(minimums, tab_height).1)
                     .max(0),
             );
             {
@@ -1857,6 +1875,7 @@ impl<T: Clone + PartialEq> Node<T> {
                 tab_height,
                 scene,
                 path,
+                minimums,
             );
             path.pop();
             return;
@@ -1872,21 +1891,21 @@ impl<T: Clone + PartialEq> Node<T> {
             SplitDirection::Right => bounds.width,
             SplitDirection::Below => bounds.height,
         };
-        let minimums: Vec<_> = children
+        let extents_minimum: Vec<_> = children
             .iter()
             .map(|(child, _, _)| {
-                let (w, h) = child.minimum_size();
+                let (w, h) = child.minimum_size_with(minimums, tab_height);
                 match direction {
                     SplitDirection::Right => w,
                     SplitDirection::Below => h,
                 }
             })
             .collect();
-        let minimum: i32 = minimums.iter().sum();
+        let minimum: i32 = extents_minimum.iter().sum();
         let gap = gap.min(length.saturating_sub(minimum).max(0) / (children.len() - 1) as i32);
         let available = length - gap * (children.len() - 1) as i32;
         let weights: Vec<_> = children.iter().map(|(_, w, _)| *w).collect();
-        let extents = distribute_extents(available, &weights, &minimums);
+        let extents = distribute_extents(available, &weights, &extents_minimum);
         let mut offset = 0;
         let mut extent = 0.0;
         let mut share = 0.0;
@@ -1914,7 +1933,7 @@ impl<T: Clone + PartialEq> Node<T> {
             }
             let original_length = path.len();
             path.extend(child_path);
-            child.arrange(child_bounds, gap, tab_height, scene, path);
+            child.arrange(child_bounds, gap, tab_height, scene, path, minimums);
             path.truncate(original_length);
             share += weight;
             offset += child_length;

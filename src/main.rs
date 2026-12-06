@@ -1,11 +1,15 @@
+mod camera;
 mod config;
 mod decorations;
 mod handlers;
 mod input;
 mod interaction;
 mod launcher;
+mod motion;
 mod navigation;
+mod pointer;
 mod selection;
+mod sizing;
 mod state;
 mod text;
 mod winit;

@@ -56,6 +56,8 @@ impl Compositor {
         {
             return false;
         }
+        self.camera.jump(self.camera.current);
+        self.camera.wheel_deadline = None;
         self.region_selection = Some(RegionSelection {
             origin: position,
             current: position,
@@ -85,12 +87,18 @@ impl Compositor {
         selection_rect(selection.origin, selection.current)
     }
 
+    pub(crate) fn selection_target_preview(&self) -> Option<Rect> {
+        self.frame_region_target(self.selection_preview()?)
+            .map(|target| target.rect)
+    }
+
     pub(crate) fn finish_region_selection(&mut self, serial: Serial) {
         let rect = self.selection_preview();
         self.region_selection = None;
         if let Some(rect) = rect {
             self.frame_region(rect, serial);
         }
+        self.arrange();
         // Restore pointer focus even after an empty or cancelled gesture.
         if let Some(pointer) = self.seat.get_pointer() {
             let location = pointer.current_location();
@@ -117,7 +125,7 @@ fn selection_rect(origin: Point<f64, Logical>, current: Point<f64, Logical>) -> 
     let width = right.saturating_sub(x);
     let height = bottom.saturating_sub(y);
     // A click or line cannot accidentally frame a region.
-    (width >= 6 && height >= 6).then_some(Rect {
+    (width >= 8 && height >= 8).then_some(Rect {
         x,
         y,
         width,

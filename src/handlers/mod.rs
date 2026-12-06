@@ -21,7 +21,7 @@ use smithay::{delegate_data_device, delegate_output, delegate_seat};
 
 impl SeatHandler for Compositor {
     type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
+    type PointerFocus = crate::pointer::PointerSurface;
     type TouchFocus = WlSurface;
 
     fn seat_state(&mut self) -> &mut SeatState<Compositor> {

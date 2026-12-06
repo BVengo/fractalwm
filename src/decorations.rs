@@ -16,10 +16,12 @@ use smithay::{
     wayland::{compositor::with_states, shell::xdg::XdgToplevelSurfaceData},
 };
 
+#[derive(Clone)]
 pub(crate) struct WindowDecoration {
     pub window: Window,
     pub outer: Rect,
     pub content: Rect,
+    pub frame_only: bool,
 }
 
 #[derive(Clone)]
@@ -29,78 +31,131 @@ pub(crate) struct TabDecoration {
     pub rect: Rect,
     pub path: Vec<usize>,
     pub title: String,
+    pub members: Vec<Window>,
 }
 
+#[derive(Clone)]
 pub(crate) struct TabGroupDecoration {
+    pub members: Vec<Window>,
     pub rect: Rect,
     pub bounds: Rect,
     pub path: Vec<usize>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DecorationScene {
     pub windows: Vec<WindowDecoration>,
     pub tabs: Vec<TabDecoration>,
     pub bars: Vec<Rect>,
     pub groups: Vec<TabGroupDecoration>,
+    pub seams: Vec<fractal_core::SplitSeam>,
+}
+
+impl DecorationScene {
+    pub(crate) fn motion_targets(&self) -> Vec<(crate::motion::VisualKey, Rect)> {
+        use crate::motion::VisualKey;
+        self.windows
+            .iter()
+            .map(|w| (VisualKey::Window(w.window.clone()), w.outer))
+            .chain(
+                self.tabs
+                    .iter()
+                    .map(|t| (VisualKey::Tab(t.members.clone()), t.rect)),
+            )
+            .chain(self.groups.iter().flat_map(|g| {
+                [
+                    (VisualKey::Bar(g.members.clone()), g.rect),
+                    (VisualKey::Group(g.members.clone()), g.bounds),
+                ]
+            }))
+            .collect()
+    }
 }
 
 impl Compositor {
-    pub(crate) fn decoration_scene(&self) -> DecorationScene {
-        let Some(geometry) = self
-            .space
-            .outputs()
-            .next()
-            .and_then(|output| self.space.output_geometry(output))
-        else {
-            return DecorationScene::default();
-        };
+    pub(crate) fn base_decoration_scene(&self) -> DecorationScene {
+        self.decoration_scene_for_layout(&self.layout)
+    }
+
+    pub(crate) fn decoration_scene_for_layout(
+        &self,
+        layout: &fractal_core::Layout<Window>,
+    ) -> DecorationScene {
+        self.scene_for_camera(layout, self.camera.current)
+    }
+
+    pub(crate) fn target_decoration_scene(&self) -> DecorationScene {
+        self.scene_for_camera(&self.layout, self.camera.target)
+    }
+
+    fn scene_for_camera(
+        &self,
+        layout: &fractal_core::Layout<Window>,
+        camera: crate::camera::CameraRect,
+    ) -> DecorationScene {
+        let output = self.output_rect();
         if let Some(window) = &self.fullscreen_window {
-            let rect = Rect {
-                x: geometry.loc.x,
-                y: geometry.loc.y,
-                width: geometry.size.w,
-                height: geometry.size.h,
-            };
             return DecorationScene {
                 windows: vec![WindowDecoration {
                     window: window.clone(),
-                    outer: rect,
-                    content: rect,
+                    outer: output,
+                    content: output,
+                    frame_only: false,
                 }],
-                tabs: vec![],
-                bars: vec![],
-                groups: vec![],
+                ..Default::default()
             };
         }
         let appearance = &self.config.appearance;
-        let scene = self.layout.rectangles_with_tabs_in_view(
-            self.navigation.current(),
-            geometry.size.w,
-            geometry.size.h,
-            appearance.margin,
-            appearance.gap,
-            appearance.tab_height,
-        );
-        let translate = |mut rect: Rect| {
-            rect.x += geometry.loc.x;
-            rect.y += geometry.loc.y;
-            rect
-        };
+        let scene = self.world_scene(layout);
+        let bounds = self.layout_bounds();
+        let project = |rect| camera.project(rect, bounds);
         let mut tabs = Vec::new();
         let mut bars = Vec::new();
         let mut groups = Vec::new();
+        let mut adjustments: Vec<(Vec<Window>, Rect, Rect)> = Vec::new();
+        let adjusted =
+            |mut rect: Rect, members: &[Window], adjustments: &[(Vec<Window>, Rect, Rect)]| {
+                for (ancestor, from, to) in adjustments {
+                    if !members.is_empty() && members.iter().all(|id| ancestor.contains(id)) {
+                        rect = crate::camera::remap(rect, *from, *to);
+                    }
+                }
+                rect
+            };
         for bar in scene.tab_bars {
-            let rect = translate(bar.rect);
-            if let Some(tab) = bar.tabs.first()
-                && let Some((_, path)) = tab.path.split_last()
-            {
-                groups.push(TabGroupDecoration {
-                    rect,
-                    bounds: translate(bar.bounds),
-                    path: path.to_vec(),
-                });
+            let path = bar
+                .tabs
+                .first()
+                .and_then(|tab| tab.path.split_last())
+                .map(|(_, path)| path.to_vec())
+                .unwrap_or_default();
+            let members = layout.windows_at(&path);
+            let group_bounds = adjusted(project(bar.bounds), &members, &adjustments);
+            let mut rect = adjusted(project(bar.rect), &members, &adjustments);
+            let child_world = Rect {
+                y: bar.rect.y + bar.rect.height,
+                height: (bar.bounds.height - bar.rect.height).max(1),
+                ..bar.bounds
+            };
+            let child = adjusted(project(child_world), &members, &adjustments);
+            if rect.y >= bounds.y - 1 {
+                rect.height = appearance
+                    .tab_height
+                    .min(group_bounds.height.saturating_sub(1))
+                    .max(0);
+                let fixed = Rect {
+                    y: rect.y + rect.height,
+                    height: (group_bounds.height - rect.height).max(1),
+                    ..group_bounds
+                };
+                adjustments.push((members.clone(), child, fixed));
             }
+            groups.push(TabGroupDecoration {
+                members,
+                rect,
+                bounds: group_bounds,
+                path,
+            });
             let titles: Vec<_> = bar
                 .tabs
                 .iter()
@@ -121,6 +176,7 @@ impl Compositor {
             bars.push(rect);
             tabs.extend(bar.tabs.into_iter().zip(titles).zip(rectangles).map(
                 |((tab, title), rect)| TabDecoration {
+                    members: layout.windows_at(&tab.path),
                     representative: tab.representative,
                     active: tab.active,
                     rect,
@@ -129,30 +185,129 @@ impl Compositor {
                 },
             ));
         }
+        let windows = scene
+            .windows
+            .into_iter()
+            .map(|(window, world_outer)| {
+                let outer = adjusted(
+                    project(world_outer),
+                    std::slice::from_ref(&window),
+                    &adjustments,
+                );
+                let frame_only = outer.width < 80 || outer.height < 52;
+                WindowDecoration {
+                    window,
+                    outer,
+                    content: inset(outer, appearance.border_width),
+                    frame_only,
+                }
+            })
+            .collect();
+        let seams = scene
+            .seams
+            .into_iter()
+            .map(|mut seam| {
+                let members = layout.windows_at(&seam.path);
+                seam.rect = adjusted(project(seam.rect), &members, &adjustments);
+                seam.bounds = adjusted(project(seam.bounds), &members, &adjustments);
+                seam
+            })
+            .collect();
         DecorationScene {
-            windows: scene
-                .windows
-                .into_iter()
-                .map(|(window, outer)| {
-                    let outer = translate(outer);
-                    WindowDecoration {
-                        window,
-                        outer,
-                        content: inset(outer, appearance.border_width),
-                    }
-                })
-                .collect(),
+            windows,
             tabs,
             bars,
             groups,
+            seams,
         }
     }
 
-    pub(crate) fn tab_under(&self, point: Point<f64, Logical>) -> Option<TabDecoration> {
-        self.decoration_scene()
-            .tabs
-            .into_iter()
-            .find(|tab| contains(tab.rect, point))
+    pub(crate) fn desired_decoration_scene(&self) -> DecorationScene {
+        let preview = self.drag_preview_layout();
+        let preview_layout = preview.as_ref().unwrap_or(&self.layout);
+        let mut scene = self.decoration_scene_for_layout(preview_layout);
+        let moved = self.dragged_windows();
+        if let (Some(source), Some(lifted)) = (self.drag_source_rect(), self.lifted_drag_rect()) {
+            let original = self.base_decoration_scene();
+            scene.windows.retain(|tile| !moved.contains(&tile.window));
+            scene
+                .tabs
+                .retain(|tab| !moved.contains(&tab.representative));
+            scene.groups.retain(|group| {
+                group.members.is_empty() || !group.members.iter().all(|w| moved.contains(w))
+            });
+            for mut tile in original
+                .windows
+                .into_iter()
+                .filter(|tile| moved.contains(&tile.window))
+            {
+                tile.outer = crate::camera::remap(tile.outer, source, lifted);
+                tile.content = inset(tile.outer, self.config.appearance.border_width);
+                tile.frame_only = false;
+                scene.windows.push(tile);
+            }
+            for mut tab in original
+                .tabs
+                .into_iter()
+                .filter(|tab| moved.contains(&tab.representative))
+            {
+                tab.rect = crate::camera::remap(tab.rect, source, lifted);
+                scene.tabs.push(tab);
+            }
+            for mut group in original.groups.into_iter().filter(|group| {
+                !group.members.is_empty() && group.members.iter().all(|w| moved.contains(w))
+            }) {
+                group.rect = crate::camera::remap(group.rect, source, lifted);
+                group.bounds = crate::camera::remap(group.bounds, source, lifted);
+                scene.groups.push(group);
+            }
+        }
+        scene.bars = scene.groups.iter().map(|g| g.rect).collect();
+        scene
+    }
+
+    pub(crate) fn decoration_scene(&self) -> DecorationScene {
+        use crate::motion::VisualKey;
+        let mut scene = self.desired_decoration_scene();
+        let now = self.start_time.elapsed();
+        let moved = self.dragged_windows();
+        if !self.camera.moving() && self.seam_drag.is_none() {
+            for tile in &mut scene.windows {
+                if !moved.contains(&tile.window) {
+                    tile.outer = self.scene_motion.rect(
+                        VisualKey::Window(tile.window.clone()),
+                        tile.outer,
+                        now,
+                    );
+                    tile.content = inset(tile.outer, self.config.appearance.border_width);
+                }
+            }
+            for tab in &mut scene.tabs {
+                if !moved.contains(&tab.representative) {
+                    tab.rect =
+                        self.scene_motion
+                            .rect(VisualKey::Tab(tab.members.clone()), tab.rect, now);
+                }
+            }
+            for group in &mut scene.groups {
+                group.rect =
+                    self.scene_motion
+                        .rect(VisualKey::Bar(group.members.clone()), group.rect, now);
+                group.bounds = self.scene_motion.rect(
+                    VisualKey::Group(group.members.clone()),
+                    group.bounds,
+                    now,
+                );
+            }
+        }
+        if let Some((_, rect)) = self.lifted_tab_rect()
+            && let Some(members) = self.drag_lifted_tab_identity()
+            && let Some(tab) = scene.tabs.iter_mut().find(|tab| tab.members == members)
+        {
+            tab.rect = rect;
+        }
+        scene.bars = scene.groups.iter().map(|g| g.rect).collect();
+        scene
     }
 }
 
@@ -161,6 +316,17 @@ pub(crate) fn contains(rect: Rect, point: Point<f64, Logical>) -> bool {
         && point.y >= f64::from(rect.y)
         && point.x < f64::from(rect.x) + f64::from(rect.width)
         && point.y < f64::from(rect.y) + f64::from(rect.height)
+}
+
+pub(crate) fn intersects(a: Rect, b: Rect) -> bool {
+    a.width > 0
+        && a.height > 0
+        && b.width > 0
+        && b.height > 0
+        && i64::from(a.x) < i64::from(b.x) + i64::from(b.width)
+        && i64::from(b.x) < i64::from(a.x) + i64::from(a.width)
+        && i64::from(a.y) < i64::from(b.y) + i64::from(b.height)
+        && i64::from(b.y) < i64::from(a.y) + i64::from(a.height)
 }
 
 fn inset(rect: Rect, width: i32) -> Rect {
@@ -200,7 +366,14 @@ impl DecorationRenderer {
         state: &Compositor,
         renderer: &mut GlesRenderer,
     ) -> Result<Vec<DecorationElement>, GlesError> {
-        let scene = state.decoration_scene();
+        let mut scene = state.decoration_scene();
+        let moved = state.dragged_windows();
+        scene
+            .windows
+            .sort_by_key(|tile| !moved.contains(&tile.window));
+        scene
+            .tabs
+            .sort_by_key(|tab| !tab.members.iter().all(|id| moved.contains(id)));
         let appearance = &state.config.appearance;
         let pointer = state
             .seat
@@ -210,6 +383,12 @@ impl DecorationRenderer {
         let mut solids = Vec::new();
         let mut labels = Vec::new();
         for tile in scene.windows {
+            if tile.frame_only {
+                solids.push((tile.outer, appearance.tab_background));
+                let title = window_title(&tile.window);
+                let icon = title.chars().next().unwrap_or('•').to_string();
+                labels.push((icon, tile.content, appearance.tab_active_text));
+            }
             if state.fullscreen_window.is_some() {
                 continue;
             }
@@ -298,6 +477,23 @@ impl DecorationRenderer {
         solids.extend(bars.into_iter().map(|bar| (bar, appearance.background)));
         let mut elements = Vec::new();
         // Custom elements render from front to back, ahead of application surfaces.
+        if let Some(target) = state.selection_target_preview() {
+            let mut color = appearance.border_active;
+            color[3] = 0.12;
+            solids.push((target, color));
+            solids.extend(
+                outline(target, 2)
+                    .into_iter()
+                    .map(|rect| (rect, appearance.border_active)),
+            );
+        }
+        if let Some(source) = state.drag_source_rect() {
+            solids.extend(
+                outline(source, 1)
+                    .into_iter()
+                    .map(|rect| (rect, appearance.border_passive)),
+            );
+        }
         if let Some(preview) = state.drop_preview() {
             let mut overlay = Vec::new();
             let mut color = appearance.border_active;
