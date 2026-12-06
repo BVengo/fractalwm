@@ -1,7 +1,9 @@
+use serde::{Deserialize, Serialize};
+
 use super::{Layout, LayoutScene, Node, Rect, SplitDirection, union_rects};
 
 /// Pixel dimensions and spacing used to arrange a layout.
-#[derive(Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct LayoutMetrics {
     pub width: i32,
     pub height: i32,

@@ -1,7 +1,9 @@
+use serde::{Deserialize, Serialize};
+
 use super::{Layout, LayoutScene, Node, Rect, union_rects};
 
 /// A spatial camera destination, identified by its windows rather than a tree path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FrameTarget<T> {
     pub windows: Vec<T>,
     pub rect: Rect,

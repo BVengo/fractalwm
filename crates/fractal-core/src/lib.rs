@@ -1,12 +1,16 @@
 //! Recursive layout policy, independent of the compositor and Wayland.
 
+use serde::{Deserialize, Serialize};
+
+pub mod desktop;
 mod framing;
+pub mod protocol;
 mod resize;
 pub use framing::FrameTarget;
 pub use resize::LayoutMetrics;
 
 /// A rectangle in compositor logical coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -15,7 +19,7 @@ pub struct Rect {
 }
 
 /// The position of a new window relative to the window being split.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SplitDirection {
     #[default]
     Right,
@@ -23,7 +27,7 @@ pub enum SplitDirection {
 }
 
 /// A direction for spatial focus navigation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusDirection {
     Left,
     Right,
@@ -96,7 +100,7 @@ impl FocusDirection {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 enum Node<T> {
     Window(T),
     Split {
@@ -112,7 +116,7 @@ enum Node<T> {
 }
 
 /// Placement of a moved window or tab relative to its destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropPlacement {
     Left,
     Right,
@@ -136,7 +140,7 @@ impl DropPlacement {
 
 /// One tab cell. Paths identify a tab child in this scene and must be refreshed
 /// after changing the layout.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Tab<T> {
     pub representative: T,
     pub active: bool,
@@ -144,7 +148,7 @@ pub struct Tab<T> {
     pub path: Vec<usize>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TabBar<T> {
     /// Entire tab-group region, including its visible content.
     pub bounds: Rect,
@@ -153,7 +157,7 @@ pub struct TabBar<T> {
 }
 
 /// A visible boundary between two split children, in layout coordinates.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SplitSeam {
     /// Path into the original tree, even when a framed view collapses ancestors.
     pub path: Vec<usize>,
@@ -168,7 +172,7 @@ pub struct SplitSeam {
     pub boundary: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LayoutScene<T> {
     pub windows: Vec<(T, Rect)>,
     pub tab_bars: Vec<TabBar<T>>,
@@ -176,7 +180,7 @@ pub struct LayoutScene<T> {
 }
 
 /// A tree of windows, proportional splits, and tab groups with one active child.
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Layout<T> {
     root: Option<Node<T>>,
 }
@@ -188,6 +192,56 @@ impl<T> Default for Layout<T> {
 }
 
 impl<T: Clone + PartialEq> Layout<T> {
+    /// Validate untrusted policy snapshots before the host adopts them.
+    pub fn validate(&self) -> Result<(), String> {
+        fn visit<T>(node: &Node<T>, depth: usize, leaves: &mut usize) -> Result<(), String> {
+            if depth > 128 {
+                return Err("layout is too deep".into());
+            }
+            match node {
+                Node::Window(_) => {
+                    *leaves += 1;
+                    if *leaves > 4096 {
+                        return Err("too many windows".into());
+                    }
+                }
+                Node::Split {
+                    ratio,
+                    first,
+                    second,
+                    ..
+                } => {
+                    if !ratio.is_finite() || *ratio <= 0.0 || *ratio >= 10_000.0 {
+                        return Err("invalid split ratio".into());
+                    }
+                    visit(first, depth + 1, leaves)?;
+                    visit(second, depth + 1, leaves)?;
+                }
+                Node::Tabs { children, active } => {
+                    if children.is_empty() || *active >= children.len() {
+                        return Err("invalid active tab".into());
+                    }
+                    for child in children {
+                        visit(child, depth + 1, leaves)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        if let Some(root) = &self.root {
+            visit(root, 0, &mut 0)?;
+        }
+        let windows = self.windows();
+        if windows
+            .iter()
+            .enumerate()
+            .any(|(i, w)| windows[..i].contains(w))
+        {
+            return Err("duplicate window identity".into());
+        }
+        Ok(())
+    }
+
     /// Split the target window, or the last leaf if the target is absent.
     /// Duplicate windows are ignored. The original window stays first.
     pub fn insert(&mut self, window: T, target: Option<&T>, direction: SplitDirection) {

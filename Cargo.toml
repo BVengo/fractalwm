@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fractal-core"]
+members = ["crates/fractal-core", "crates/fractal-policy"]
 resolver = "3"
 
 [package]
@@ -8,7 +8,13 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
+[features]
+default = ["native"]
+native = ["dep:xcursor", "smithay/backend_drm", "smithay/backend_gbm", "smithay/backend_libinput", "smithay/backend_udev", "smithay/backend_session_libseat"]
+
 [dependencies]
+xcursor = { version = "0.3.11", optional = true }
+serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 fractal-core = { path = "crates/fractal-core" }
