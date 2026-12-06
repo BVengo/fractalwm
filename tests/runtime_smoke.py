@@ -34,6 +34,10 @@ def client():
     with (directory / f"client-{index}.log").open("w") as output:
         os.dup2(output.fileno(), 1)
         os.dup2(output.fileno(), 2)
+    # The full interaction scenario uses client 2 to test native move requests.
+    # Record its negotiated decoration mode: an SSD client has no client titlebar.
+    if index == 2:
+        os.environ["WAYLAND_DEBUG"] = "1"
     os.execvp("alacritty", ["alacritty", "--title", f"Notes {index}", "--print-events", "--config-file", "/dev/null", "-e", "cat"])
 
 
@@ -134,7 +138,7 @@ def foreign_focus_window():
         x11.XCloseDisplay(display)
 
 
-def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_layout=False, interaction_only=False):
+def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_layout=False, interaction_only=False, keybindings_only=False):
     directory.mkdir(mode=0o700)
     local_config = directory / "config.toml"
     local_config.write_text(config.read_text())
@@ -236,6 +240,46 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
             margin = appearance.get("margin", 16)
             gap = appearance.get("gap", 16)
             border = appearance.get("border_width", 2)
+            if keybindings_only:
+                # Help is modal: launch shortcuts and pointer clicks must not affect clients.
+                key("ctrl+alt+slash")
+                capture("active-keybindings")
+                for _ in range(14):
+                    key("Down")
+                capture("zoom-keybindings")
+                key(launch_key)
+                key("Down")
+                mouse(width // 2, height // 2)
+                run("xdotool", "click", "1")
+                if len(client_logs()) != 1:
+                    raise RuntimeError("Help modal allowed an application launch")
+                key("Escape")
+                key("ctrl+alt+slash")
+                key("ctrl+alt+slash")  # The configured help binding also closes it.
+                write_config('[keybindings]\nshow_keybindings = "Ctrl+Alt+B"\nlaunch = "Ctrl+Alt+Y"\nfocus_left = ""\n')
+                key("ctrl+alt+r")
+                wait_until(lambda: "Configuration reloaded" in compositor_log.read_text(), "help configuration reload")
+                key("ctrl+alt+b")
+                capture("remapped-keybindings")
+                key("ctrl+alt+y")
+                if len(client_logs()) != 1:
+                    raise RuntimeError("Remapped help shortcut failed to open modal")
+                key("Escape")
+                key("ctrl+alt+y")
+                wait_until(lambda: enters(1), "launch after closing remapped help")
+                previous_focus = enters(0)
+                key("ctrl+alt+shift+q")
+                wait_until(lambda: "CloseRequested" in (directory / "client-1.log").read_text(),
+                           "close request delivered to focused client")
+                wait_until(lambda: enters(0) > previous_focus, "focus returns after closing client")
+                key("ctrl+alt+shift+q")
+                wait_until(lambda: "CloseRequested" in (directory / "client-0.log").read_text(),
+                           "close request delivered to last client")
+                key("ctrl+alt+shift+q")  # Closing with no focus is harmless.
+                close_window(window)
+                if process.wait(timeout=8):
+                    raise RuntimeError("Compositor failed to close after help test")
+                return {"input_modifier": input_modifier, "help_modal": "passed", "reload": "passed"}
             key(launch_key)
             wait_until(lambda: enters(1) and focus_count(0, False), "new horizontal tile focus")
             half_width = (width - 2 * margin - gap) // 2 - 2 * border
@@ -667,12 +711,23 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
             wait_until(lambda: "Starting border layout drag" in compositor_log.read_text(), "plain border drag")
             key("Escape")
             run("xdotool", "mouseup", "1")
-            mouse(width - 150, margin + appearance.get("tab_height", 28) + border + 15)
-            run("xdotool", "mousedown", "1")
-            mouse(width // 4, height // 2)
-            wait_until(lambda: "Starting titlebar layout drag" in compositor_log.read_text(), "native titlebar drag")
-            key("Escape")
-            run("xdotool", "mouseup", "1")
+            server_decorated = re.search(
+                r"zxdg_toplevel_decoration_v1[^\n]*\.configure\(2\)",
+                (directory / "client-2.log").read_text(errors="replace"),
+            )
+            if server_decorated:
+                # Client-side titlebar move requests cannot occur in this mode.
+                # Plain border dragging above covers the undecorated frame; focus
+                # the right client before checking ordinary input on the left.
+                mouse(width - 150, height // 2)
+                run("xdotool", "click", "1")
+            else:
+                mouse(width - 150, margin + appearance.get("tab_height", 28) + border + 15)
+                run("xdotool", "mousedown", "1")
+                mouse(width // 4, height // 2)
+                wait_until(lambda: "Starting titlebar layout drag" in compositor_log.read_text(), "native titlebar drag")
+                key("Escape")
+                run("xdotool", "mouseup", "1")
             before = enters(1)
             mouse(width // 4, height // 2)
             run("xdotool", "click", "1")
@@ -725,6 +780,9 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
             key("ctrl+alt+y")
             wait_until(lambda: enters(3), "launch with reloaded shortcut")
             capture("reloaded-appearance")
+            key("ctrl+alt+slash")
+            capture("reloaded-keybindings")
+            key("Escape")
             valid_config = local_config.read_text()
             write_config('[appearance]\ngap = -1\n')
             key("ctrl+alt+r")
@@ -813,6 +871,8 @@ def main():
     parser.add_argument("--screenshots", type=Path, help="save review screenshots (requires ImageMagick import)")
     parser.add_argument("--reference-layout-only", action="store_true",
                         help="only run weighted-column reference parity scenarios")
+    parser.add_argument("--keybindings-only", action="store_true",
+                        help="only test active shortcut help, modal input, and remapping")
     parser.add_argument("--interaction-only", action="store_true",
                         help="only run indexed tab insertion, group dragging, and cancellation")
     parser.add_argument("--client", action="store_true", help=argparse.SUPPRESS)
@@ -833,6 +893,13 @@ def main():
         parser.error("build the compositor first with cargo build --locked")
     with tempfile.TemporaryDirectory(prefix="fractalwm-smoke-") as temporary:
         directory = Path(temporary)
+        if arguments.keybindings_only:
+            results = [smoke(arguments.binary.resolve(), config, "ctrl+alt+Return", directory / name,
+                             arguments.screenshots, keybindings_only=True)
+                       for name, config in [("help-nested", ROOT / "config.nested.toml"),
+                                            ("help-meta", ROOT / "config.example.toml")]]
+            print(json.dumps({"result": "passed", "scenarios": results}, indent=2))
+            return
         if arguments.interaction_only:
             results = [smoke(arguments.binary.resolve(), config, "ctrl+alt+Return", directory / name,
                              arguments.screenshots, interaction_only=True)
