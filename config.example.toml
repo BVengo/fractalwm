@@ -25,12 +25,19 @@ new_window = "horizontal"
 # Spacing uses compositor logical pixels. Margin is the output's outer padding;
 # gap is the space between tiles. Both must be nonnegative and shrink on small outputs.
 [appearance]
+# Native desktop preference for applications, including the Settings portal.
+# "dark" (default) or "light"; Meta+R applies changes to running clients.
+# Requires gsettings-desktop-schemas, xdg-desktop-portal and xdg-desktop-portal-gtk.
+# Nested mode leaves the host desktop preference alone. Tile colors below are independent.
+color_scheme = "dark"
 margin = 16
 gap = 16
 # Red, green, blue, alpha, each from 0.0 to 1.0.
 background = [0.1, 0.1, 0.1, 1.0]
 # Borders are inset into tiles. Selected means pointer hover; active means keyboard focus.
 border_width = 2
+# Logical pixels, 0..256; 0 gives square corners. Fullscreen stays square.
+corner_radius = 12
 border_passive = [0.24, 0.27, 0.32, 1.0]
 border_selected = [0.53, 0.63, 0.76, 1.0]
 border_active = [0.36, 0.69, 0.95, 1.0]
@@ -48,8 +55,10 @@ tab_active_text = [0.95, 0.97, 1.0, 1.0]
 # Bindings require exact modifiers, ignoring Caps Lock and Num Lock.
 # Use an empty string to disable an action. Duplicate shortcuts are rejected.
 [keybindings]
+# show_keybindings = "Meta+slash" # Active shortcuts modal; Escape closes it.
 # Defaults below are documented as comments; uncomment to override an action.
 # launch = "Meta+Return"
+# close = "Meta+Shift+Q"
 # focus_left = "Meta+Left"
 # focus_right = "Meta+Right"
 # focus_up = "Meta+Up"
@@ -57,6 +66,11 @@ tab_active_text = [0.95, 0.97, 1.0, 1.0]
 # tab_next = "Meta+Page_Down"
 # tab_previous = "Meta+Page_Up"
 # reload_config = "Meta+R"
+# restart = "Meta+Shift+R" # Restarts the host and closes application windows.
+# reload_behavior = "Meta+Shift+B" # Dev only: rebuild/reload behavior; keeps windows.
+# rebuild_host = "" # Optional dev-only host rebuild/install/restart; closes windows.
+# quit = "Meta+Shift+E"
+# switch_vt_1 = "Meta+F1" # Native only; switch_vt_2 through switch_vt_12 likewise.
 
 # Move the nearest visible seam on the chosen axis in five percentage point steps.
 # Opposite arrows reverse that seam: both growing and shrinking are available.

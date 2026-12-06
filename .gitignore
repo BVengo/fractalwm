@@ -2,6 +2,10 @@
 target/
 **/*.rs.bk
 
+# Python smoke-test and installer caches
+__pycache__/
+*.py[cod]
+
 # Coverage and profiling
 /coverage/
 /tarpaulin-report.html

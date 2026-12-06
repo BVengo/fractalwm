@@ -11,7 +11,7 @@ then started to create a real WM for Mac after the great reception to it. This i
 claim any credit for the ideas here at this stage, I just really wanted to be able to use what was demoed for myself. Perhaps this
 will come into its own as a unique Linux WM but, for now, that is not my goal.
 
-## Running the prototype
+## Running
 
 Must be run on Wayland.
 Open a nested compositor window and run the prototype:
@@ -19,6 +19,86 @@ Open a nested compositor window and run the prototype:
 ```sh
 cargo run --locked -- --config ./config.nested.toml
 ```
+
+For a native desktop on a local VT, outside Niri or another compositor:
+
+```sh
+cargo run --locked -- --backend native --config ./config.example.toml
+```
+
+The native backend currently drives one connected output on one GPU. It uses
+libseat for device access and VT switching, and libinput for input. Select a GPU
+with `FRACTALWM_DRM_DEVICE=/dev/dri/cardN` if necessary. Meta+F1 through F12
+switch VTs; Meta+Shift+E exits; Meta+Shift+R restarts the compositor (closing
+application windows). All three are configurable and listed in Meta+/ help. This is an experimental development session;
+multi-monitor hotplug, screen locking, screen sharing portals, and XWayland are not yet
+implemented. Native display operation needs testing on your hardware.
+
+### Develop inside FractalWM
+
+Install the compositor and a development launcher linked to this checkout:
+
+```sh
+python3 scripts/install-dev.py
+```
+
+From a local VT, launch the native development session. For nested testing, use
+the second command instead:
+
+```sh
+~/.local/bin/fractalwm-dev --backend native
+~/.local/bin/fractalwm-dev --backend nested --config ./config.nested.toml
+```
+
+To add **FractalWM (Development)** to your display manager's session menu:
+
+```sh
+sudo install -Dm644 ~/.local/share/wayland-sessions/fractalwm-dev.desktop /usr/share/wayland-sessions/fractalwm-dev.desktop
+```
+
+You can run without installing using `cargo run --locked -- --backend native
+--dev "$PWD" --config ./config.example.toml`. Put options before `--command`;
+everything after its executable belongs to that application.
+
+In development mode, saving Rust or manifest changes under `crates/` builds and
+tests a replacement worker in the background.
+Layout, focus, framing, docking, resizing, touchpad gesture recognition and routing,
+shortcut defaults and command plans, camera pan/zoom and animations, view history,
+selection rectangles, client sizing, appearance defaults, tab compaction, and
+shortcut-help geometry reload without closing applications. Explicit configuration overrides take
+precedence over live shortcut defaults.
+
+**Meta+Shift+B** (**Ctrl+Alt+Shift+B** in nested mode) explicitly rebuilds and
+reloads behavior, including when sources have not changed. This keeps application
+connections and window state alive; it does not install or restart the host.
+An on-screen panel shows rebuild progress, success, failure, and rollback.
+Progress stays visible until completion; success disappears after 4.5 seconds,
+while errors stay for 12 seconds. Outside `--dev` sessions, the shortcut explains
+that live rebuilding is unavailable. Failed builds keep the current behavior;
+see `target/fractalwm-dev/build.log` for details.
+
+Failed compilation or tests keep the current worker. A replacement must pass the
+versioned snapshot protocol, layout validation, and each desktop operation's
+result contract. A crashed, unresponsive, or invalid worker rolls back to the
+preceding worker or the host's built-in behavior. The host retains layout,
+view history, gesture progress, focus, and application connections between calls;
+a worker replacement does not reset them. Build output is in
+`target/fractalwm-dev/build.log`.
+
+The host retains Wayland objects, graphics buffers, device access, event adapters,
+configuration file I/O, and the application of worker decisions. Changes to these
+host facilities or to incompatible protocol/state schemas still need a one-time
+host rebuild/install and restart, which closes applications. For that explicit
+operation, run `python3 scripts/install-dev.py`, then use **Meta+Shift+R**.
+An optional `rebuild_host` binding can run it from a development session; it has
+no default shortcut. Its output is in `target/fractalwm-dev/host-build.log`.
+New feature behavior should be implemented in the worker using the existing host
+operations; see [CONTRIBUTING.md](CONTRIBUTING.md). Builds and tests do not guarantee
+that a behavioral change is correct, but failed replacements preserve the session.
+
+Without a configuration file, native mode uses Meta and nested mode uses Ctrl+Alt.
+An explicit `[input] modifier` overrides that choice in either mode. Configuration
+still reloads with the active profile's R shortcut.
 
 ### Controls
 
@@ -31,7 +111,9 @@ FractalWM receives it, so the nested profile avoids those conflicts.
 
 | Shortcut | Action |
 | --- | --- |
+| Meta+/ | Show active keyboard shortcuts and descriptions |
 | Meta+Enter | Launch another instance of the configured application |
+| Meta+Shift+Q | Close the focused window |
 | Meta+Arrow keys | Focus the nearest tile in that direction |
 | Meta+Page Down / Page Up | Switch to the next / previous tab |
 | Meta+R | Reload configuration |
@@ -54,6 +136,13 @@ FractalWM receives it, so the nested profile avoids those conflicts.
 | Double click a tab or compact tile | Frame it / restore the previous view |
 | Escape during a drag | Cancel the move or region selection |
 
+The shortcut modal (Meta+/, or Ctrl+Alt+/ in the nested profile) lists the current
+compiled bindings, including custom remaps and active zoom aliases. Disabled
+bindings are omitted. Only configurable keyboard bindings appear in this helper;
+built-in pointer and touch gestures are described below. Descriptions appear on the left, with right-aligned key
+pills on the right; alternate shortcuts are stacked within their action. Scroll or use Up/Down to see more; Escape or the help
+shortcut closes it. Keyboard and pointer actions are blocked while it is open.
+Set `show_keybindings` in `[keybindings]` to remap or disable the help shortcut.
 
 Focus navigation follows the tile geometry, preferring windows aligned with the
 current tile. It stops at the layout's edges. If no window is focused, an arrow
@@ -69,8 +158,19 @@ history remembers up to 64 transitions. Camera transitions animate the existing 
 Content scales during motion rather than receiving a new size every frame. Client
 minimum and maximum sizes constrain content sizing; very small tiles show a compact
 placeholder that remains draggable. Meta+middle drag pans, and adding Shift scales
-around the press point. Modified continuous touchpad scrolling scales around the
-pointer and snaps to a spatial frame after the gesture stops.
+around the press point. On a touchpad, swipe with two fingers to move focus in
+that direction, including to windows outside the current zoomed view. Three-finger
+swipes also move focus. Swipe up with four fingers for the overview of all windows;
+swipe down with four fingers to restore the previous non-overview framing. Repeating
+up in overview or down outside overview leaves the view in place. Pinch to zoom;
+moving the pinch also pans the view. Hold Meta (Ctrl+Alt in the nested profile) and
+scroll with two fingers to pan in either axis. Unmodified two-finger swipes are
+reserved for focus navigation. Focus changes happen on finger lift-off (or a short
+idle pause), with small movements ignored. Pinch and modified pan navigation snap
+to a spatial frame when the gesture ends; Escape cancels an active gesture.
+Native swipe and pinch gestures require the libinput backend; two-finger focus
+navigation and modified scrolling also work in the nested backend when the host
+supplies finger scroll events.
 
 Hold Meta (Ctrl+Alt in the nested profile) and drag with the **right mouse button**
 to draw a selection rectangle. The closest matching panel, group, or contiguous
@@ -177,7 +277,8 @@ Reloading placement affects future windows and preserves the current arrangement
 The former `split_right`, `split_below`, and `tab_new` shortcuts have been removed;
 remove those entries from older configuration files and use `[layout]` instead.
 
-Appearance settings include independent margins and gaps, border thickness,
+Appearance settings include independent margins and gaps (both default to 16 logical pixels), border thickness,
+and `corner_radius` (default 12, range 0–256; use 0 for square corners),
 passive/hovered/active border colors, and tab height, padding, and colors. Colors
 use RGBA components from 0 to 1. See [config.example.toml](config.example.toml)
 for every option. Meta+R applies appearance and shortcut changes together;
@@ -189,14 +290,45 @@ Use stable Rust and development libraries for Wayland, xkbcommon and EGL, plus
 an OpenGL ES capable graphics stack and an installed sans-serif font. On Arch/EndeavourOS:
 
 ```sh
-sudo pacman -S --needed wayland libxkbcommon libglvnd alacritty ttf-dejavu
+sudo pacman -S --needed wayland libxkbcommon libglvnd libdrm mesa libinput systemd-libs seatd alacritty ttf-dejavu
 ```
 
 On Debian/Ubuntu, the build dependencies are:
 
 ```sh
-sudo apt-get install libwayland-dev libxkbcommon-dev libegl1-mesa-dev fonts-dejavu-core
+sudo apt-get install libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgbm-dev libdrm-dev libinput-dev libudev-dev libseat-dev fonts-dejavu-core
 ```
+
+For a nested-only build, use `cargo run --no-default-features --locked --
+--backend nested --config ./config.nested.toml`; the native build libraries are
+then unnecessary.
 
 ## Contributing
 See [CONTRIBUTING.md](CONTRIBUTING.md) for checks.
+
+### Native desktop appearance
+
+Set `[appearance] color_scheme = "dark"` (default) or `"light"` in your
+FractalWM config and press Meta+R to apply it. Native startup and reload publish
+this preference through `org.gnome.desktop.interface` GSettings and select the
+matching Adwaita GTK theme. Nested sessions leave the host preference alone.
+These are persistent user desktop settings, shared with other GTK desktops.
+Compositor tile colors remain independently configurable.
+
+Install `gsettings-desktop-schemas`, `xdg-desktop-portal`, and
+`xdg-desktop-portal-gtk`, and run inside a D-Bus user session. The development
+installer includes `fractalwm-portals.conf` selecting the GTK Settings backend,
+using the desktop-specific [portal configuration](https://flatpak.github.io/xdg-desktop-portal/docs/portals.conf.html).
+Applications that follow the system color-scheme preference receive updates;
+explicit application overrides still take precedence. Alacritty's
+[`decorations_theme_variant`](https://alacritty.org/config-alacritty.html)
+should be `"None"` (the default) to follow the system; its terminal color palette
+is an application setting.
+
+Native pointers use the installed Xcursor theme (`default`, with Adwaita as a
+fallback). Set `XCURSOR_THEME` and `XCURSOR_SIZE` before launching FractalWM to
+choose a different theme or size. Application cursor surfaces, hotspots, hidden
+cursors, and animated theme frames are supported. Applications supporting
+`xdg-decoration` are configured for server-side decorations and hide their own
+titlebar. FractalWM currently draws titles for tab groups only; standalone windows
+(including terminals) have a border without a titlebar.
