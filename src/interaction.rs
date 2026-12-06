@@ -177,6 +177,10 @@ impl Compositor {
             .decoration_scene()
             .windows
             .into_iter()
+            .filter(|tile| {
+                self.space.element_location(&tile.window).is_some()
+                    && crate::decorations::intersects(tile.outer, self.output_rect())
+            })
             .map(|tile| (tile.window, tile.outer))
             .collect();
         if move_toward(&mut self.layout, &source, direction, &rectangles) {

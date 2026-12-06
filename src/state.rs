@@ -215,26 +215,21 @@ impl Compositor {
                 .map_element(window.clone(), (rect.x, rect.y), false);
 
             let toplevel = window.toplevel().unwrap();
-            let minimum = self
-                .window_minimums()
-                .into_iter()
-                .find(|(candidate, _)| *candidate == window)
-                .map(|(_, m)| m)
-                .unwrap_or((80, 28));
             let output = self.output_rect();
-            let border = self.config.appearance.border_width * 2;
-            let maximum =
+            let client_size =
                 smithay::wayland::compositor::with_states(toplevel.wl_surface(), |states| {
-                    states
+                    *states
                         .cached_state
                         .get::<smithay::wayland::shell::xdg::SurfaceCachedState>()
                         .current()
-                        .max_size
                 });
             let size = crate::sizing::configure_size(
                 (rect.width, rect.height),
-                (minimum.0 - border, minimum.1 - border),
-                (maximum.w, maximum.h),
+                (
+                    client_size.min_size.w.max(80),
+                    client_size.min_size.h.max(28),
+                ),
+                (client_size.max_size.w, client_size.max_size.h),
                 (output.width, output.height),
             );
             let freeze = self.pointer_drag.is_some()
@@ -339,6 +334,10 @@ impl Compositor {
             .decoration_scene()
             .windows
             .into_iter()
+            .filter(|tile| {
+                self.space.element_location(&tile.window).is_some()
+                    && crate::decorations::intersects(tile.outer, self.output_rect())
+            })
             .map(|tile| (tile.window, tile.content))
             .collect();
         if let Some(window) = direction.neighbor(self.focused_window().as_ref(), &rectangles) {

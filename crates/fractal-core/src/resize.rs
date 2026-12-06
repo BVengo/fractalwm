@@ -498,6 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn extreme_minimums_keep_nested_cramped_layouts_inside_the_output() {
+        let mut layout = row();
+        layout.insert_tab(4, Some(&1));
+        layout.insert(5, Some(&4), SplitDirection::Below);
+        let minimums: Vec<_> = (1..=5).map(|id| (id, (i32::MAX, i32::MAX))).collect();
+        for (width, height) in [(1000, 800), (1, 1), (0, 0)] {
+            let scene = layout.rectangles_with_minimums(
+                LayoutMetrics {
+                    width,
+                    height,
+                    margin: 16,
+                    gap: 16,
+                    tab_height: 28,
+                },
+                &minimums,
+            );
+            assert_eq!(scene.windows.len(), 4);
+            for (_, rect) in &scene.windows {
+                assert!(rect.x >= 0 && rect.y >= 0 && rect.width >= 0 && rect.height >= 0);
+                assert!(i64::from(rect.x) + i64::from(rect.width) <= i64::from(width));
+                assert!(i64::from(rect.y) + i64::from(rect.height) <= i64::from(height));
+            }
+        }
+    }
+
+    #[test]
     fn divider_pushes_nearest_neighbors_and_stops_at_global_minimums() {
         let mut layout = row();
         assert!(layout.push_seam_in_view(&[], 0, &[], 9000, METRICS, &[]));

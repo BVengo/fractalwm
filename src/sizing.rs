@@ -1,3 +1,12 @@
+/// Include decoration insets while keeping unbounded client hints representable.
+pub(crate) fn layout_minimum(client: (i32, i32), border: i32) -> (i32, i32) {
+    let inset = border.max(0).saturating_mul(2);
+    (
+        client.0.max(80).saturating_add(inset),
+        client.1.max(28).saturating_add(inset),
+    )
+}
+
 /// Choose a client layout size independently of the size used to display its buffer.
 pub(crate) fn configure_size(
     requested: (i32, i32),
@@ -19,7 +28,20 @@ pub(crate) fn configure_size(
 
 #[cfg(test)]
 mod tests {
-    use super::configure_size;
+    use super::{configure_size, layout_minimum};
+
+    #[test]
+    fn large_client_minimums_preserve_content_hints_and_bound_layout_insets() {
+        assert_eq!(
+            layout_minimum((i32::MAX, i32::MAX), 2),
+            (i32::MAX, i32::MAX)
+        );
+        assert_eq!(layout_minimum((0, 0), 2), (84, 32));
+        assert_eq!(
+            configure_size((100, 100), (i32::MAX, i32::MAX), (0, 0), (1000, 800)),
+            (i32::MAX, i32::MAX)
+        );
+    }
 
     #[test]
     fn minimum_takes_precedence_over_the_output_layout_cap() {

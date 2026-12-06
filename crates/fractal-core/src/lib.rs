@@ -1901,8 +1901,9 @@ impl<T: Clone + PartialEq> Node<T> {
                 }
             })
             .collect();
-        let minimum: i32 = extents_minimum.iter().sum();
-        let gap = gap.min(length.saturating_sub(minimum).max(0) / (children.len() - 1) as i32);
+        let minimum: i64 = extents_minimum.iter().map(|value| i64::from(*value)).sum();
+        let gap =
+            gap.min(((i64::from(length) - minimum).max(0) / (children.len() - 1) as i64) as i32);
         let available = length - gap * (children.len() - 1) as i32;
         let weights: Vec<_> = children.iter().map(|(_, w, _)| *w).collect();
         let extents = distribute_extents(available, &weights, &extents_minimum);
@@ -1998,11 +1999,11 @@ fn union_rects(rects: &[Rect]) -> Option<Rect> {
 }
 
 fn distribute_extents(total: i32, weights: &[f64], minimums: &[i32]) -> Vec<f64> {
-    let minimum: i32 = minimums.iter().sum();
-    if total < minimum {
+    let minimum: f64 = minimums.iter().map(|value| f64::from(*value)).sum();
+    if f64::from(total) < minimum {
         return minimums
             .iter()
-            .map(|m| f64::from(*m) * f64::from(total) / f64::from(minimum.max(1)))
+            .map(|m| f64::from(*m) * f64::from(total) / minimum.max(1.0))
             .collect();
     }
     let mut fixed = vec![false; weights.len()];

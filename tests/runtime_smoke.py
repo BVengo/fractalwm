@@ -261,6 +261,27 @@ def smoke(binary, config, launch_key, directory, screenshots=None, *, reference_
                     hold_modifiers(False)
                     wait_until(lambda: (client_size(0), client_size(1)) == original_sizes,
                                "camera gesture cancellation restores view and content sizes")
+                key("ctrl+alt+Left")
+                before = enters(1)
+                mouse(3 * width // 4, height // 2)
+                hold_modifiers(True)
+                run("xdotool", "click", "4")
+                hold_modifiers(False)
+                wait_until(lambda: enters(1) > before and client_size(1)[0] == width - 2 * margin - 2 * border,
+                           "pointer framing transfers focus from a hidden client to its destination")
+                hidden_focus = enters(0)
+                key("ctrl+alt+Left")
+                if enters(0) != hidden_focus:
+                    raise RuntimeError("Directional focus escaped the framed view")
+                key("ctrl+alt+h")
+                key("ctrl+alt+space")
+                wait_until(lambda: (client_size(0), client_size(1)) == original_sizes,
+                           "overview restores sizes after framed keyboard movement")
+                before = enters(0)
+                mouse(width // 4, height // 2)
+                run("xdotool", "click", "1")
+                wait_until(lambda: enters(0) > before, "framed keyboard movement preserves hidden sibling order")
+                key("ctrl+alt+Right")
                 key(launch_key)
                 wait_until(lambda: enters(2), "third client for indexed insertion")
                 drag((width - margin - 50, height // 2), (width // 4, height // 2), modifiers=True, snapshot="initial-tab-merge")

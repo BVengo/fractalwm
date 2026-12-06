@@ -165,10 +165,10 @@ impl Compositor {
             .focused_window()
             .filter(|window| self.space.element_location(window).is_some())
             .or_else(|| {
-                self.decoration_scene()
+                self.target_decoration_scene()
                     .windows
                     .into_iter()
-                    .next()
+                    .find(|tile| self.space.element_location(&tile.window).is_some())
                     .map(|tile| tile.window)
             });
         self.focus_window(focused.as_ref(), serial);

@@ -222,8 +222,13 @@ impl crate::Compositor {
                         })
                     })
                     .unwrap_or_default();
-                let border = self.config.appearance.border_width * 2;
-                (window, (min.w.max(80) + border, min.h.max(28) + border))
+                (
+                    window,
+                    crate::sizing::layout_minimum(
+                        (min.w, min.h),
+                        self.config.appearance.border_width,
+                    ),
+                )
             })
             .collect()
     }
