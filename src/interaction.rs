@@ -1,5 +1,5 @@
 //! Compositor-owned gestures and validated client titlebar move requests.
-use fractal_core::{DropPlacement, FocusDirection, Layout, Rect, SplitDirection, SplitSeam};
+use fractal_core::{DropPlacement, FocusDirection, Rect, SplitDirection, SplitSeam};
 use smithay::{
     backend::input::ButtonState,
     desktop::Window,
@@ -9,10 +9,10 @@ use smithay::{
     wayland::shell::xdg::ToplevelSurface,
 };
 
-use crate::Compositor;
+use crate::{Compositor, policy::Layout};
 use std::time::{Duration, Instant};
 
-const TARGET_SETTLE: Duration = Duration::from_millis(150);
+#[cfg(test)]
 const PICKUP_DURATION: Duration = Duration::from_millis(280);
 
 pub(crate) struct PointerDrag {
@@ -111,9 +111,11 @@ impl PickupMotion {
     }
 
     fn amount(&self, now: Instant) -> f64 {
-        let t = (now.duration_since(self.changed_at).as_secs_f64() / PICKUP_DURATION.as_secs_f64())
-            .min(1.0);
-        self.from + (self.target - self.from) * (1.0 - (1.0 - t).powi(3))
+        crate::policy::behavior::query(fractal_core::desktop::PickupAmount {
+            from: self.from,
+            target: self.target,
+            elapsed: now.duration_since(self.changed_at).as_secs_f64(),
+        })
     }
 
     fn set_compact(&mut self, compact: bool, now: Instant) {
@@ -686,7 +688,9 @@ impl Compositor {
             }
             let dx = position.x - drag.origin.x;
             let dy = position.y - drag.origin.y;
-            drag.moved |= dx * dx + dy * dy >= 36.0;
+            drag.moved |= dx * dx + dy * dy
+                >= crate::policy::behavior::query(fractal_core::desktop::InteractionSettings {})
+                    .drag_distance_squared;
             drag.position = position;
             if drag
                 .source_bar
@@ -731,7 +735,13 @@ impl Compositor {
                 .candidate
                 .as_ref()
                 .is_some_and(|(_, preview)| preview.reorder);
-        if !sorting && now.duration_since(drag.candidate_since) < TARGET_SETTLE {
+        if !sorting
+            && now.duration_since(drag.candidate_since)
+                < Duration::from_millis(
+                    crate::policy::behavior::query(fractal_core::desktop::InteractionSettings {})
+                        .settle_ms,
+                )
+        {
             return false;
         }
         if drag.candidate.as_ref().map(|(action, _)| action)
@@ -1157,20 +1167,12 @@ fn lifted_rect(
     position: Point<f64, Logical>,
     compact: f64,
 ) -> Rect {
-    let fraction = compact.clamp(0.0, 1.0);
-    let width =
-        f64::from(source.width) + f64::from(source.width.min(380) - source.width) * fraction;
-    let height =
-        f64::from(source.height) + f64::from(source.height.min(260) - source.height) * fraction;
-    let grab_x = (origin.x - f64::from(source.x)) / f64::from(source.width.max(1));
-    let grab_y = origin.y - f64::from(source.y);
-    let compact_grab_y = grab_y.min(18.0);
-    Rect {
-        x: (position.x - grab_x * width).round() as i32,
-        y: (position.y - grab_y - (compact_grab_y - grab_y) * fraction).round() as i32,
-        width: width.round().max(1.0) as i32,
-        height: height.round().max(1.0) as i32,
-    }
+    crate::policy::behavior::query(fractal_core::desktop::LiftedRect {
+        source,
+        origin: (origin.x, origin.y).into(),
+        position: (position.x, position.y).into(),
+        compact,
+    })
 }
 
 #[cfg(test)]
@@ -1216,20 +1218,7 @@ fn unmodified(modifiers: &smithay::input::keyboard::ModifiersState) -> bool {
 }
 
 fn seam_hit_rect(seam: &SplitSeam) -> Rect {
-    let mut rect = seam.rect;
-    match seam.direction {
-        SplitDirection::Right => {
-            let width = rect.width.max(6).min(seam.bounds.width);
-            rect.x -= (width - rect.width) / 2;
-            rect.width = width;
-        }
-        SplitDirection::Below => {
-            let height = rect.height.max(6).min(seam.bounds.height);
-            rect.y -= (height - rect.height) / 2;
-            rect.height = height;
-        }
-    }
-    rect
+    crate::policy::behavior::query(fractal_core::desktop::SeamHit { seam: seam.clone() })
 }
 
 fn seam_distance(seam: &SplitSeam, position: Point<f64, Logical>) -> f64 {
@@ -1350,66 +1339,22 @@ fn placement_label(placement: DropPlacement) -> &'static str {
 /// Reserve a small band at the output edge for docking beside the whole view.
 /// Outside releases still cancel, and tiny outputs keep a usable central zone.
 fn output_edge_at(rect: Rect, point: Point<f64, Logical>, gap: i32) -> Option<DropPlacement> {
-    if !crate::decorations::contains(rect, point) {
-        return None;
-    }
-    let distances = [
-        (point.x - f64::from(rect.x), DropPlacement::Left),
-        (
-            f64::from(rect.x + rect.width) - point.x,
-            DropPlacement::Right,
-        ),
-        (point.y - f64::from(rect.y), DropPlacement::Above),
-        (
-            f64::from(rect.y + rect.height) - point.y,
-            DropPlacement::Below,
-        ),
-    ];
-    let band = f64::from(gap.max(8));
-    distances
-        .into_iter()
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .filter(|(distance, _)| *distance <= band)
-        .map(|(_, placement)| placement)
+    crate::policy::behavior::query(fractal_core::desktop::OutputEdge {
+        rect,
+        point: (point.x, point.y).into(),
+        gap,
+    })
 }
 
 fn placement_at(rect: Rect, point: Point<f64, Logical>) -> DropPlacement {
-    let x = (point.x - f64::from(rect.x)) / f64::from(rect.width.max(1));
-    let y = (point.y - f64::from(rect.y)) / f64::from(rect.height.max(1));
-    let edges = [
-        (x, DropPlacement::Left),
-        (1.0 - x, DropPlacement::Right),
-        (y, DropPlacement::Above),
-        (1.0 - y, DropPlacement::Below),
-    ];
-    let (distance, placement) = edges
-        .into_iter()
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .unwrap();
-    if distance <= 0.28 {
-        placement
-    } else {
-        DropPlacement::Tab
-    }
+    crate::policy::behavior::query(fractal_core::desktop::PlacementAt {
+        rect,
+        point: (point.x, point.y).into(),
+    })
 }
 
-fn preview_rect(mut rect: Rect, placement: DropPlacement) -> Rect {
-    match placement {
-        DropPlacement::Left => rect.width /= 2,
-        DropPlacement::Right => {
-            let half = rect.width / 2;
-            rect.x += half;
-            rect.width -= half;
-        }
-        DropPlacement::Above => rect.height /= 2,
-        DropPlacement::Below => {
-            let half = rect.height / 2;
-            rect.y += half;
-            rect.height -= half;
-        }
-        DropPlacement::Tab => {}
-    }
-    rect
+fn preview_rect(rect: Rect, placement: DropPlacement) -> Rect {
+    crate::policy::behavior::query(fractal_core::desktop::PreviewRect { rect, placement })
 }
 
 #[cfg(test)]

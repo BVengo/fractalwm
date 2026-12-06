@@ -8,60 +8,11 @@ use std::{
 use serde::Deserialize;
 use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    Launch,
-    FocusLeft,
-    FocusRight,
-    FocusUp,
-    FocusDown,
-    TabNext,
-    TabPrevious,
-    ReloadConfig,
-    ResizeLeft,
-    ResizeRight,
-    ResizeUp,
-    ResizeDown,
-    Fullscreen,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    FrameFocused,
-    ViewBack,
-    ViewForward,
-    MoveLeft,
-    MoveRight,
-    MoveUp,
-    MoveDown,
-}
+pub use fractal_core::desktop::shortcuts::Action;
+#[cfg(test)]
+use fractal_core::desktop::shortcuts::DEFAULT_BINDINGS;
 
-const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
-    ("launch", Action::Launch, "Ctrl+Alt+Return"),
-    ("focus_left", Action::FocusLeft, "Ctrl+Alt+Left"),
-    ("focus_right", Action::FocusRight, "Ctrl+Alt+Right"),
-    ("focus_up", Action::FocusUp, "Ctrl+Alt+Up"),
-    ("focus_down", Action::FocusDown, "Ctrl+Alt+Down"),
-    ("tab_next", Action::TabNext, "Ctrl+Alt+Page_Down"),
-    ("tab_previous", Action::TabPrevious, "Ctrl+Alt+Page_Up"),
-    ("reload_config", Action::ReloadConfig, "Ctrl+Alt+R"),
-    ("resize_left", Action::ResizeLeft, "Ctrl+Alt+Shift+Left"),
-    ("resize_right", Action::ResizeRight, "Ctrl+Alt+Shift+Right"),
-    ("resize_up", Action::ResizeUp, "Ctrl+Alt+Shift+Up"),
-    ("resize_down", Action::ResizeDown, "Ctrl+Alt+Shift+Down"),
-    ("fullscreen", Action::Fullscreen, "Ctrl+Alt+F"),
-    ("zoom_in", Action::ZoomIn, "Ctrl+Alt+equal"),
-    ("zoom_out", Action::ZoomOut, "Ctrl+Alt+minus"),
-    ("zoom_reset", Action::ZoomReset, "Ctrl+Alt+space"),
-    ("frame_focused", Action::FrameFocused, "Ctrl+Alt+Home"),
-    ("view_back", Action::ViewBack, "Ctrl+Alt+bracketleft"),
-    ("view_forward", Action::ViewForward, "Ctrl+Alt+bracketright"),
-    ("move_left", Action::MoveLeft, "Ctrl+Alt+H"),
-    ("move_right", Action::MoveRight, "Ctrl+Alt+L"),
-    ("move_up", Action::MoveUp, "Ctrl+Alt+K"),
-    ("move_down", Action::MoveDown, "Ctrl+Alt+J"),
-];
-
-/// The current backend runs nested, so missing configuration stays host-friendly.
+/// Native sessions select Meta; nested sessions select Ctrl+Alt.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 pub enum InputModifier {
     #[serde(alias = "Super", alias = "Logo")]
@@ -169,14 +120,46 @@ impl Binding {
         Ok(binding)
     }
 
-    fn matches(self, modifiers: &ModifiersState, key: Keysym) -> bool {
-        self.ctrl == modifiers.ctrl
-            && self.alt == modifiers.alt
-            && self.shift == modifiers.shift
-            && self.logo == modifiers.logo
-            && !modifiers.iso_level3_shift
-            && !modifiers.iso_level5_shift
-            && self.key == normalize_key(key)
+    fn label(self) -> String {
+        let mut parts = Vec::new();
+        for (enabled, name) in [
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.logo, "Meta"),
+            (self.shift, "Shift"),
+        ] {
+            if enabled {
+                parts.push(name.to_owned());
+            }
+        }
+        let name = match self.key {
+            Keysym::Return => "Enter".into(),
+            Keysym::Page_Down => "Page Down".into(),
+            Keysym::Page_Up => "Page Up".into(),
+            Keysym::space => "Space".into(),
+            Keysym::plus => "Plus".into(),
+            Keysym::KP_Add => "Keypad Plus".into(),
+            Keysym::KP_Subtract => "Keypad Minus".into(),
+            _ => self
+                .key
+                .key_char()
+                .filter(|c| !c.is_control())
+                .map(|c| c.to_uppercase().collect())
+                .unwrap_or_else(|| xkb::keysym_get_name(self.key).replace('_', " ")),
+        };
+        parts.push(name);
+        parts.join("+")
+    }
+
+    fn chord(self) -> fractal_core::desktop::KeyChord {
+        fractal_core::desktop::KeyChord {
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            logo: self.logo,
+            extra: false,
+            key: self.key.raw(),
+        }
     }
 }
 
@@ -197,7 +180,11 @@ fn normalize_key(key: Keysym) -> Keysym {
 }
 
 #[derive(Clone, Debug)]
-pub struct Keybindings(Vec<(Action, Binding)>);
+pub struct Keybindings(
+    Vec<(Action, Binding)>,
+    BTreeMap<String, String>,
+    InputModifier,
+);
 
 impl Keybindings {
     fn compile(
@@ -211,10 +198,13 @@ impl Keybindings {
                 ));
             }
         }
+        let original_overrides = overrides.clone();
         let mut bindings = Vec::new();
-        for &(name, action, default) in DEFAULT_BINDINGS {
+        for (name, action, default) in
+            crate::policy::behavior::query(fractal_core::desktop::DefaultBindings {})
+        {
             let shortcut = overrides
-                .remove(name)
+                .remove(&name)
                 .unwrap_or_else(|| default.replacen("Ctrl+Alt", modifier.prefix(), 1));
             if shortcut.is_empty() {
                 continue;
@@ -233,82 +223,79 @@ impl Keybindings {
         if let Some(name) = overrides.keys().next() {
             return Err(format!("unknown keybinding action {name:?}"));
         }
-        Ok(Self(bindings))
+        Ok(Self(bindings, original_overrides, modifier))
+    }
+
+    /// Describe the same compiled bindings and alias precedence used for dispatch.
+    pub fn entries(&self) -> Vec<(String, &'static str)> {
+        self.live_bindings()
+            .iter()
+            .map(|(action, binding)| {
+                let mut labels = vec![binding.label()];
+                let aliases: &[Keysym] = match (action, binding.key) {
+                    (Action::ZoomIn, Keysym::equal | Keysym::plus) => {
+                        &[Keysym::plus, Keysym::KP_Add]
+                    }
+                    (Action::ZoomOut, Keysym::minus) => &[Keysym::KP_Subtract],
+                    _ => &[],
+                };
+                for &key in aliases {
+                    let alias = Binding {
+                        key,
+                        shift: binding.shift || key == Keysym::plus,
+                        ..*binding
+                    };
+                    let modifiers = ModifiersState {
+                        ctrl: alias.ctrl,
+                        alt: alias.alt,
+                        shift: alias.shift,
+                        logo: alias.logo,
+                        ..Default::default()
+                    };
+                    let label = alias.label();
+                    if self.action(&modifiers, key) == Some(*action) && !labels.contains(&label) {
+                        labels.push(label);
+                    }
+                }
+                (labels.join(" / "), action.description())
+            })
+            .collect()
+    }
+
+    fn live_bindings(&self) -> Vec<(Action, Binding)> {
+        Self::compile(self.1.clone(), self.2)
+            .map(|bindings| bindings.0)
+            .unwrap_or_else(|_| self.0.clone())
     }
 
     pub fn action(&self, modifiers: &ModifiersState, key: Keysym) -> Option<Action> {
-        self.0
-            .iter()
-            .find(|(_, binding)| binding.matches(modifiers, key))
-            .map(|(action, _)| *action)
-            .or_else(|| {
-                // '+' usually arrives as Shift+equal. Keep exact user bindings
-                // first, then accept the conventional zoom keys and keypad.
-                self.0.iter().find_map(|(action, binding)| {
-                    let alias = match (action, binding.key, key) {
-                        (Action::ZoomIn, Keysym::equal | Keysym::plus, Keysym::plus) => {
-                            let mut modifiers = *modifiers;
-                            if !binding.shift {
-                                modifiers.shift = false;
-                            }
-                            binding.matches(&modifiers, binding.key)
-                        }
-                        (Action::ZoomIn, Keysym::equal | Keysym::plus, Keysym::KP_Add)
-                        | (Action::ZoomOut, Keysym::minus, Keysym::KP_Subtract) => {
-                            binding.matches(modifiers, binding.key)
-                        }
-                        _ => false,
-                    };
-                    alias.then_some(*action)
-                })
-            })
+        let bindings = self
+            .live_bindings()
+            .into_iter()
+            .map(|(action, binding)| (action, binding.chord()))
+            .collect();
+        crate::policy::behavior::query(fractal_core::desktop::Shortcut {
+            bindings,
+            key: fractal_core::desktop::KeyChord {
+                ctrl: modifiers.ctrl,
+                alt: modifiers.alt,
+                shift: modifiers.shift,
+                logo: modifiers.logo,
+                extra: modifiers.iso_level3_shift || modifiers.iso_level5_shift,
+                key: normalize_key(key).raw(),
+            },
+        })
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Appearance {
-    pub gap: i32,
-    pub margin: i32,
-    pub background: [f32; 4],
-    pub border_width: i32,
-    pub border_passive: [f32; 4],
-    pub border_selected: [f32; 4],
-    pub border_active: [f32; 4],
-    pub tab_height: i32,
-    pub tab_padding: i32,
-    pub tab_background: [f32; 4],
-    pub tab_selected: [f32; 4],
-    pub tab_active: [f32; 4],
-    pub tab_text: [f32; 4],
-    pub tab_active_text: [f32; 4],
-}
-
-impl Default for Appearance {
-    fn default() -> Self {
-        Self {
-            gap: 16,
-            margin: 16,
-            background: [0.1, 0.1, 0.1, 1.0],
-            border_width: 2,
-            border_passive: [0.24, 0.27, 0.32, 1.0],
-            border_selected: [0.53, 0.63, 0.76, 1.0],
-            border_active: [0.36, 0.69, 0.95, 1.0],
-            tab_height: 28,
-            tab_padding: 8,
-            tab_background: [0.15, 0.17, 0.21, 1.0],
-            tab_selected: [0.27, 0.32, 0.40, 1.0],
-            tab_active: [0.22, 0.36, 0.49, 1.0],
-            tab_text: [0.72, 0.76, 0.83, 1.0],
-            tab_active_text: [0.95, 0.97, 1.0, 1.0],
-        }
-    }
-}
+pub use fractal_core::desktop::appearance::{Appearance, ColorScheme};
 
 #[derive(Clone, Debug)]
 pub struct Config {
     source: Option<ConfigSource>,
+    default_modifier: InputModifier,
     pub appearance: Appearance,
+    appearance_overrides: serde_json::Value,
     pub layout: LayoutSettings,
     pub keybindings: Keybindings,
     pub input: InputSettings,
@@ -323,17 +310,25 @@ struct ConfigSource {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
-    appearance: Appearance,
+    appearance: BTreeMap<String, toml::Value>,
     layout: LayoutSettings,
     keybindings: BTreeMap<String, String>,
-    input: InputSettings,
+    input: RawInputSettings,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawInputSettings {
+    modifier: Option<InputModifier>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             source: None,
+            default_modifier: InputModifier::default(),
             appearance: Appearance::default(),
+            appearance_overrides: serde_json::json!({}),
             layout: LayoutSettings::default(),
             input: InputSettings::default(),
             keybindings: Keybindings::compile(BTreeMap::new(), InputModifier::default())
@@ -344,6 +339,13 @@ impl Default for Config {
 
 impl Config {
     pub fn load(explicit: Option<&Path>) -> Result<Self, String> {
+        Self::load_with_modifier(explicit, InputModifier::CtrlAlt)
+    }
+
+    pub fn load_with_modifier(
+        explicit: Option<&Path>,
+        modifier: InputModifier,
+    ) -> Result<Self, String> {
         let path = match explicit {
             Some(path) => path.to_path_buf(),
             None => match default_path(
@@ -351,82 +353,90 @@ impl Config {
                 std::env::var_os("HOME"),
             ) {
                 Some(path) => path,
-                None => return Ok(Self::default()),
+                None => return Self::defaults(modifier),
             },
         };
-        Self::load_path(&path, explicit.is_some())
+        let path = std::path::absolute(path)
+            .map_err(|error| format!("could not resolve config path: {error}"))?;
+        Self::read_source(
+            ConfigSource {
+                path,
+                required: explicit.is_some(),
+            },
+            modifier,
+        )
     }
 
     /// Read the same configuration location chosen at startup. A failed reload
     /// leaves this configuration intact; callers apply only a successful result.
     /// A missing default file resets settings to defaults and remains reloadable.
+    pub(crate) fn live_appearance(&self) -> Result<Appearance, String> {
+        crate::policy::behavior::query(fractal_core::desktop::AppearancePolicy {
+            overrides: self.appearance_overrides.clone(),
+        })
+    }
+
     pub fn reload(&self) -> Result<Self, String> {
         match &self.source {
-            Some(source) => Self::read_source(source.clone()),
-            None => Ok(Self::default()),
+            Some(source) => Self::read_source(source.clone(), self.default_modifier),
+            None => Self::defaults(self.default_modifier),
         }
     }
 
+    #[cfg(test)]
     fn load_path(path: &Path, required: bool) -> Result<Self, String> {
         let path = std::path::absolute(path)
             .map_err(|error| format!("could not resolve config {}: {error}", path.display()))?;
-        Self::read_source(ConfigSource { path, required })
+        Self::read_source(ConfigSource { path, required }, InputModifier::CtrlAlt)
     }
 
-    fn read_source(source: ConfigSource) -> Result<Self, String> {
+    fn defaults(modifier: InputModifier) -> Result<Self, String> {
+        Ok(Self {
+            default_modifier: modifier,
+            input: InputSettings { modifier },
+            keybindings: Keybindings::compile(BTreeMap::new(), modifier)?,
+            ..Self::default()
+        })
+    }
+
+    fn read_source(source: ConfigSource, modifier: InputModifier) -> Result<Self, String> {
         let path = &source.path;
         let mut config = match std::fs::read_to_string(path) {
-            Ok(contents) => Self::parse(&contents)
+            Ok(contents) => Self::parse_with_modifier(&contents, modifier)
                 .map_err(|error| format!("invalid config {}: {error}", path.display()))?,
             Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => {
-                Self::default()
+                Self::defaults(modifier)?
             }
             Err(error) => return Err(format!("could not read config {}: {error}", path.display())),
         };
+        config.default_modifier = modifier;
         config.source = Some(source);
         Ok(config)
     }
 
+    #[cfg(test)]
     fn parse(source: &str) -> Result<Self, String> {
+        Self::parse_with_modifier(source, InputModifier::CtrlAlt)
+    }
+
+    fn parse_with_modifier(source: &str, default_modifier: InputModifier) -> Result<Self, String> {
         let raw: RawConfig = toml::from_str(source).map_err(|error| error.to_string())?;
-        let appearance = &raw.appearance;
-        for (name, value) in [
-            ("gap", appearance.gap),
-            ("margin", appearance.margin),
-            ("border_width", appearance.border_width),
-            ("tab_height", appearance.tab_height),
-            ("tab_padding", appearance.tab_padding),
-        ] {
-            if value < 0 {
-                return Err(format!("appearance.{name} must be nonnegative"));
-            }
-        }
-        for (name, color) in [
-            ("background", appearance.background),
-            ("border_passive", appearance.border_passive),
-            ("border_selected", appearance.border_selected),
-            ("border_active", appearance.border_active),
-            ("tab_background", appearance.tab_background),
-            ("tab_selected", appearance.tab_selected),
-            ("tab_active", appearance.tab_active),
-            ("tab_text", appearance.tab_text),
-            ("tab_active_text", appearance.tab_active_text),
-        ] {
-            if color
-                .iter()
-                .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
-            {
-                return Err(format!(
-                    "appearance.{name} must contain four finite values between 0 and 1"
-                ));
-            }
-        }
+        let input = InputSettings {
+            modifier: raw.input.modifier.unwrap_or(default_modifier),
+        };
+        let appearance_overrides =
+            serde_json::to_value(raw.appearance).map_err(|error| error.to_string())?;
+        let appearance = crate::policy::behavior::query(fractal_core::desktop::AppearancePolicy {
+            overrides: appearance_overrides.clone(),
+        })?;
         Ok(Self {
             source: None,
-            appearance: raw.appearance,
+            default_modifier,
+            appearance,
+            appearance_overrides,
             layout: raw.layout,
-            keybindings: Keybindings::compile(raw.keybindings, raw.input.modifier)?,
-            input: raw.input,
+            keybindings: Keybindings::compile(raw.keybindings, input.modifier)?,
+            input,
         })
     }
 }
@@ -488,6 +498,63 @@ mod tests {
             let _ = std::fs::remove_file(&self.path);
             let _ = std::fs::remove_dir(&self.directory);
         }
+    }
+
+    #[test]
+    fn close_shortcut_follows_profile_and_supports_overrides() {
+        for (profile, base) in [
+            (
+                "Meta",
+                ModifiersState {
+                    logo: true,
+                    ..Default::default()
+                },
+            ),
+            ("Ctrl+Alt", modifiers()),
+        ] {
+            let config = Config::parse(&format!("[input]\nmodifier = '{profile}'")).unwrap();
+            let shifted = ModifiersState {
+                shift: true,
+                ..base
+            };
+            assert_eq!(
+                config.keybindings.action(&shifted, Keysym::Q),
+                Some(Action::Close)
+            );
+            assert_eq!(config.keybindings.action(&base, Keysym::q), None);
+            assert!(
+                config
+                    .keybindings
+                    .entries()
+                    .contains(&(format!("{profile}+Shift+Q"), Action::Close.description()))
+            );
+            let disabled = Config::parse(&format!(
+                "[input]\nmodifier = '{profile}'\n[keybindings]\nclose = ''"
+            ))
+            .unwrap();
+            assert_eq!(disabled.keybindings.action(&shifted, Keysym::Q), None);
+        }
+        let remapped = Config::parse("[keybindings]\nclose = 'Alt+F4'").unwrap();
+        assert_eq!(
+            remapped.keybindings.action(
+                &ModifiersState {
+                    alt: true,
+                    ..Default::default()
+                },
+                Keysym::F4
+            ),
+            Some(Action::Close)
+        );
+        assert_eq!(
+            remapped.keybindings.action(
+                &ModifiersState {
+                    shift: true,
+                    ..modifiers()
+                },
+                Keysym::Q
+            ),
+            None
+        );
     }
 
     #[test]
@@ -724,6 +791,157 @@ mod tests {
         file.write("[input]\nmodifier = 'Typo'");
         assert!(nested.reload().is_err());
         assert_eq!(nested.input.modifier, InputModifier::CtrlAlt);
+    }
+
+    #[test]
+    fn help_lists_live_remaps_omits_disabled_and_respects_alias_precedence() {
+        let file = TemporaryConfig::new();
+        file.write("[input]\nmodifier = 'Meta'\n[keybindings]\nlaunch = 'Alt+Return'\nfocus_left = ''\nview_back = 'Meta+Shift+plus'");
+        let config = Config::load(Some(&file.path)).unwrap();
+        let entries = config.keybindings.entries();
+        assert!(entries.contains(&("Alt+Enter".into(), Action::Launch.description())));
+        assert!(
+            !entries
+                .iter()
+                .any(|(_, description)| *description == Action::FocusLeft.description())
+        );
+        assert!(entries.contains(&("Meta+/".into(), Action::ShowKeybindings.description())));
+        let zoom = entries
+            .iter()
+            .find(|(_, description)| *description == Action::ZoomIn.description())
+            .unwrap();
+        assert!(
+            !zoom.0.contains("Shift"),
+            "explicit binding shadows shifted plus alias"
+        );
+        assert!(zoom.0.contains("Keypad Plus"));
+        file.write("[keybindings]\nlaunch = 'Ctrl+Y'\nshow_keybindings = 'Alt+F1'\nzoom_in = ''");
+        let updated = config.reload().unwrap();
+        let entries = updated.keybindings.entries();
+        assert!(entries.contains(&("Ctrl+Y".into(), Action::Launch.description())));
+        assert!(entries.contains(&("Alt+F1".into(), Action::ShowKeybindings.description())));
+        assert!(
+            !entries
+                .iter()
+                .any(|(_, description)| *description == Action::ZoomIn.description())
+        );
+        assert!(!entries.iter().any(|(binding, _)| binding == "Alt+Enter"));
+        assert!(Config::parse("[keybindings]\nlaunch = 'Ctrl+Alt+slash'").is_err());
+    }
+
+    #[test]
+    fn native_modifier_default_survives_missing_partial_and_deleted_configuration() {
+        let file = TemporaryConfig::new();
+        let source = ConfigSource {
+            path: file.path.clone(),
+            required: false,
+        };
+        let missing = Config::read_source(source, InputModifier::Meta).unwrap();
+        assert_eq!(missing.input.modifier, InputModifier::Meta);
+        file.write("[appearance]\ngap = 4\n[input]\n");
+        let partial = missing.reload().unwrap();
+        assert_eq!(partial.input.modifier, InputModifier::Meta);
+        file.write("[input]\nmodifier = 'Ctrl+Alt'\n");
+        assert_eq!(
+            partial.reload().unwrap().input.modifier,
+            InputModifier::CtrlAlt
+        );
+        std::fs::remove_file(&file.path).unwrap();
+        assert_eq!(
+            partial.reload().unwrap().input.modifier,
+            InputModifier::Meta
+        );
+    }
+
+    #[test]
+    fn native_defaults_cover_session_commands_without_ctrl_alt() {
+        let config = Config::parse_with_modifier("", InputModifier::Meta).unwrap();
+        assert!(
+            config
+                .keybindings
+                .0
+                .iter()
+                .all(|(_, binding)| !(binding.ctrl && binding.alt))
+        );
+        let meta = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        let shifted = ModifiersState {
+            shift: true,
+            ..meta
+        };
+        assert_eq!(
+            config.keybindings.action(&shifted, Keysym::R),
+            Some(Action::Restart)
+        );
+        assert_eq!(
+            config.keybindings.action(&shifted, Keysym::E),
+            Some(Action::Quit)
+        );
+        assert_eq!(
+            config.keybindings.action(&shifted, Keysym::B),
+            Some(Action::ReloadBehavior)
+        );
+        for (index, key) in [
+            Keysym::F1,
+            Keysym::F2,
+            Keysym::F3,
+            Keysym::F4,
+            Keysym::F5,
+            Keysym::F6,
+            Keysym::F7,
+            Keysym::F8,
+            Keysym::F9,
+            Keysym::F10,
+            Keysym::F11,
+            Keysym::F12,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                config.keybindings.action(&meta, key),
+                Some(Action::SwitchVt(index as u8 + 1))
+            );
+        }
+        let entries = config.keybindings.entries();
+        for (_, action, default) in DEFAULT_BINDINGS {
+            if default.is_empty() {
+                continue;
+            }
+            assert!(
+                entries
+                    .iter()
+                    .any(|(_, description)| *description == action.description())
+            );
+        }
+        let remapped = Config::parse_with_modifier("[keybindings]\nrestart = 'Alt+F5'\nquit = ''\nswitch_vt_1 = 'Meta+F12'\nswitch_vt_12 = ''", InputModifier::Meta).unwrap();
+        assert_eq!(
+            remapped.keybindings.action(&meta, Keysym::F12),
+            Some(Action::SwitchVt(1))
+        );
+        assert_eq!(remapped.keybindings.action(&shifted, Keysym::E), None);
+        assert!(
+            remapped
+                .keybindings
+                .entries()
+                .contains(&("Alt+F5".into(), Action::Restart.description()))
+        );
+    }
+
+    #[test]
+    fn desktop_color_scheme_is_validated_and_reloadable() {
+        let file = TemporaryConfig::new();
+        file.write("[appearance]\ncolor_scheme = 'dark'");
+        let config = Config::load(Some(&file.path)).unwrap();
+        assert_eq!(config.appearance.color_scheme, ColorScheme::Dark);
+        file.write("[appearance]\ncolor_scheme = 'light'");
+        let updated = config.reload().unwrap();
+        assert_eq!(updated.appearance.color_scheme, ColorScheme::Light);
+        file.write("[appearance]\ncolor_scheme = 'unknown'");
+        assert!(updated.reload().is_err());
+        assert_eq!(updated.appearance.color_scheme, ColorScheme::Light);
     }
 
     #[test]

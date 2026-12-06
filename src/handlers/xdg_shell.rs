@@ -205,3 +205,33 @@ impl Compositor {
         });
     }
 }
+
+// FractalWM already draws title/tab bars, so negotiate a single compositor-owned
+// frame rather than leaving clients to add a second, independently themed bar.
+impl smithay::wayland::shell::xdg::decoration::XdgDecorationHandler for Compositor {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        configure_decoration(&toplevel);
+    }
+
+    fn request_mode(
+        &mut self,
+        toplevel: ToplevelSurface,
+        _mode: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+    ) {
+        configure_decoration(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        configure_decoration(&toplevel);
+    }
+}
+
+fn configure_decoration(toplevel: &ToplevelSurface) {
+    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+    toplevel.with_pending_state(|state| state.decoration_mode = Some(Mode::ServerSide));
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_configure();
+    }
+}
+
+smithay::delegate_xdg_decoration!(Compositor);

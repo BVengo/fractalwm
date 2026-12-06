@@ -159,6 +159,31 @@ fn render_frame(
     let damage = {
         let (renderer, mut framebuffer) = backend.bind()?;
 
+        let elements = frame_elements(state, renderer, decorations)?;
+        let result = damage_tracker.render_output(
+            renderer,
+            &mut framebuffer,
+            0,
+            &elements,
+            state.config.appearance.background,
+        )?;
+
+        result.damage.cloned()
+    };
+
+    if let Some(damage) = damage {
+        backend.submit(Some(&damage))?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn frame_elements(
+    state: &Compositor,
+    renderer: &mut GlesRenderer,
+    decorations: &mut DecorationRenderer,
+) -> Result<Vec<FrameElement>, Box<dyn std::error::Error>> {
+    Ok({
         let mut elements: Vec<FrameElement> = decorations
             .elements(state, renderer)?
             .into_iter()
@@ -207,11 +232,26 @@ fn render_frame(
                         .map(FrameElement::Surface)
                 }));
             }
-            let content_crop = Rectangle::new(
-                (tile.content.x, tile.content.y).into(),
-                (tile.content.width, tile.content.height).into(),
-            );
-            if let Some(crop) = output_crop.intersection(content_crop) {
+            let radius = if state.fullscreen_window.is_some() {
+                0
+            } else {
+                state
+                    .config
+                    .appearance
+                    .corner_radius
+                    .saturating_sub(state.config.appearance.border_width)
+            };
+            let clips = crate::policy::behavior::query(fractal_core::desktop::RoundedRegion {
+                rect: tile.content,
+                radius,
+                border: None,
+            });
+            for clip in clips {
+                let content_crop =
+                    Rectangle::new((clip.x, clip.y).into(), (clip.width, clip.height).into());
+                let Some(crop) = output_crop.intersection(content_crop) else {
+                    continue;
+                };
                 let surfaces: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                     render_elements_from_surface_tree(
                         renderer,
@@ -233,27 +273,12 @@ fn render_frame(
             }
         }
         lifted_elements.extend(elements);
-        let elements = lifted_elements;
-        let result = damage_tracker.render_output(
-            renderer,
-            &mut framebuffer,
-            0,
-            &elements,
-            state.config.appearance.background,
-        )?;
-
-        result.damage.cloned()
-    };
-
-    if let Some(damage) = damage {
-        backend.submit(Some(&damage))?;
-    }
-
-    Ok(())
+        lifted_elements
+    })
 }
 
 render_elements! {
-    FrameElement<=GlesRenderer>;
+    pub(crate) FrameElement<=GlesRenderer>;
     Decoration=DecorationElement,
     Surface=CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>>>,
 }

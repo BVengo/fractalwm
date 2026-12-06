@@ -19,15 +19,11 @@ struct Motion {
 
 impl Motion {
     fn at(&self, now: Duration) -> Rect {
-        let t = (now.saturating_sub(self.started).as_secs_f64() / 0.18).clamp(0.0, 1.0);
-        let t = 1.0 - (1.0 - t).powi(3);
-        let lerp = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * t).round() as i32;
-        Rect {
-            x: lerp(self.from.x, self.target.x),
-            y: lerp(self.from.y, self.target.y),
-            width: lerp(self.from.width, self.target.width),
-            height: lerp(self.from.height, self.target.height),
-        }
+        crate::policy::behavior::query(fractal_core::desktop::MotionRect {
+            from: self.from,
+            target: self.target,
+            elapsed: now.saturating_sub(self.started).as_secs_f64(),
+        })
     }
 }
 

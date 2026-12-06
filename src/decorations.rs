@@ -79,7 +79,7 @@ impl Compositor {
 
     pub(crate) fn decoration_scene_for_layout(
         &self,
-        layout: &fractal_core::Layout<Window>,
+        layout: &crate::policy::Layout<Window>,
     ) -> DecorationScene {
         self.scene_for_camera(layout, self.camera.current)
     }
@@ -90,7 +90,7 @@ impl Compositor {
 
     fn scene_for_camera(
         &self,
-        layout: &fractal_core::Layout<Window>,
+        layout: &crate::policy::Layout<Window>,
         camera: crate::camera::CameraRect,
     ) -> DecorationScene {
         let output = self.output_rect();
@@ -384,7 +384,16 @@ impl DecorationRenderer {
         let mut labels = Vec::new();
         for tile in scene.windows {
             if tile.frame_only {
-                solids.push((tile.outer, appearance.tab_background));
+                let shape = crate::policy::behavior::query(fractal_core::desktop::RoundedRegion {
+                    rect: tile.outer,
+                    radius: appearance.corner_radius,
+                    border: None,
+                });
+                solids.extend(
+                    shape
+                        .into_iter()
+                        .map(|rect| (rect, appearance.tab_background)),
+                );
                 let title = window_title(&tile.window);
                 let icon = title.chars().next().unwrap_or('•').to_string();
                 labels.push((icon, tile.content, appearance.tab_active_text));
@@ -399,46 +408,12 @@ impl DecorationRenderer {
             } else {
                 appearance.border_passive
             };
-            let outer = tile.outer;
-            let content = tile.content;
-            solids.extend([
-                (
-                    Rect {
-                        x: outer.x,
-                        y: outer.y,
-                        width: outer.width,
-                        height: content.y - outer.y,
-                    },
-                    color,
-                ),
-                (
-                    Rect {
-                        x: outer.x,
-                        y: content.y + content.height,
-                        width: outer.width,
-                        height: outer.y + outer.height - content.y - content.height,
-                    },
-                    color,
-                ),
-                (
-                    Rect {
-                        x: outer.x,
-                        y: content.y,
-                        width: content.x - outer.x,
-                        height: content.height,
-                    },
-                    color,
-                ),
-                (
-                    Rect {
-                        x: content.x + content.width,
-                        y: content.y,
-                        width: outer.x + outer.width - content.x - content.width,
-                        height: content.height,
-                    },
-                    color,
-                ),
-            ]);
+            let border = crate::policy::behavior::query(fractal_core::desktop::RoundedRegion {
+                rect: tile.outer,
+                radius: appearance.corner_radius,
+                border: Some(appearance.border_width),
+            });
+            solids.extend(border.into_iter().map(|rect| (rect, color)));
         }
         // Reserve the full bar while keeping its tabs compact at the left edge.
         let bars = scene.bars;
@@ -615,6 +590,144 @@ impl DecorationRenderer {
             overlay.push((rect, color));
             overlay.append(&mut solids);
             solids = overlay;
+        }
+        if let Some(offset) = state.keybindings_modal {
+            let help = crate::keybindings::HelpLayout::new(state.output_rect());
+            let entries = state.help_entries();
+            let offset = offset.min(help.maximum_offset(&entries));
+            let rows = help.visible_rows(&entries, offset);
+            // All labels precede solids in the render list. Hide underlying labels
+            // so they cannot bleed through the modal's opaque panel and dimmer.
+            labels.clear();
+            solids.clear();
+
+            labels.push((
+                "Keyboard shortcuts".into(),
+                Rect {
+                    x: help.panel.x + 20,
+                    y: help.panel.y + 16,
+                    width: (help.panel.width - 40).max(1),
+                    height: 24,
+                },
+                appearance.tab_active_text,
+            ));
+            for &(index, rect) in &rows {
+                let (binding, description) = &entries[index];
+                let mut text = state.text.borrow_mut();
+                let key_width = binding
+                    .split(" / ")
+                    .map(|shortcut| {
+                        shortcut
+                            .split('+')
+                            .map(|key| text.measure(key) + 16)
+                            .sum::<i32>()
+                            + (shortcut.split('+').count() as i32 - 1) * 16
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .min(rect.width * 3 / 5);
+                let key_left = rect.x + rect.width - key_width;
+                labels.push((
+                    description.to_string(),
+                    Rect {
+                        width: (key_left - rect.x - 20).max(1),
+                        height: 26,
+                        ..rect
+                    },
+                    appearance.tab_active_text,
+                ));
+                for (line, shortcut) in binding.split(" / ").enumerate() {
+                    let keys: Vec<_> = shortcut.split('+').collect();
+                    let natural_width = keys.iter().map(|key| text.measure(key) + 16).sum::<i32>()
+                        + (keys.len() as i32 - 1) * 16;
+                    let available = (key_width - (keys.len() as i32 - 1) * 16).max(0);
+                    let natural_pills = (natural_width - (keys.len() as i32 - 1) * 16).max(1);
+                    let widths: Vec<_> = keys
+                        .iter()
+                        .map(|key| {
+                            ((text.measure(key) + 16) * available / natural_pills)
+                                .min(text.measure(key) + 16)
+                        })
+                        .collect();
+                    let mut x = rect.x + rect.width
+                        - widths.iter().sum::<i32>()
+                        - (keys.len() as i32 - 1) * 16;
+                    for (part, (key, &width)) in keys.iter().zip(&widths).enumerate() {
+                        let chip = Rect {
+                            x,
+                            y: rect.y + line as i32 * crate::keybindings::KEY_SPACING,
+                            width,
+                            height: crate::keybindings::KEY_HEIGHT,
+                        };
+                        if width > 0 {
+                            solids.extend(
+                                rounded_pill(chip)
+                                    .into_iter()
+                                    .map(|rect| (rect, appearance.tab_selected)),
+                            );
+                            if width > 8 {
+                                let measured = text.measure(key).min(width - 8);
+                                labels.push((
+                                    key.to_string(),
+                                    Rect {
+                                        x: x + (width - measured) / 2,
+                                        width: measured.max(1),
+                                        ..chip
+                                    },
+                                    appearance.border_active,
+                                ));
+                            }
+                        }
+                        x += width;
+                        if part + 1 < keys.len() {
+                            labels.push((
+                                "+".into(),
+                                Rect {
+                                    x: x + 3,
+                                    width: 10,
+                                    ..chip
+                                },
+                                appearance.tab_text,
+                            ));
+                            x += 16;
+                        }
+                    }
+                }
+            }
+            solids.push((help.panel, appearance.tab_background));
+            solids.push((state.output_rect(), [0.0, 0.0, 0.0, 0.72]));
+            let end = rows.last().map_or(offset, |(index, _)| index + 1);
+            labels.push((
+                format!(
+                    "{}–{} of {} · ↑/↓ or scroll · Esc to close",
+                    if end == 0 { 0 } else { offset + 1 },
+                    end,
+                    entries.len()
+                ),
+                Rect {
+                    x: help.panel.x + 20,
+                    y: help.panel.y + help.panel.height - 32,
+                    width: (help.panel.width - 40).max(1),
+                    height: 20,
+                },
+                appearance.tab_text,
+            ));
+        }
+        if let Some((stage, elapsed_ms)) = crate::policy::runtime::feedback()
+            && let Some(notice) =
+                crate::policy::behavior::query(fractal_core::desktop::ReloadFeedback {
+                    output: state.output_rect(),
+                    stage,
+                    elapsed_ms,
+                })
+        {
+            // All text precedes solid elements; hide covered labels so the
+            // notification's opaque background also occludes their text.
+            labels.retain(|(_, rect, _)| !intersects(*rect, notice.rect));
+            labels.push((notice.title, notice.title_rect, appearance.tab_active_text));
+            labels.push((notice.detail, notice.detail_rect, appearance.tab_text));
+            solids.insert(0, (notice.rect, appearance.tab_background));
+            solids.insert(0, (notice.accent_rect, notice.accent));
         }
         for (index, (text, rect, color)) in labels.iter().enumerate() {
             let needs_update = self.labels.get(index).is_none_or(|label| {
@@ -815,28 +928,34 @@ fn label_rect(tab: Rect, padding: i32) -> Rect {
 
 /// Use title widths until a bar overflows, then shrink proportionally. Never stretch.
 fn compact_tabs(bar: Rect, widths: &[i32]) -> Vec<Rect> {
-    let total: i64 = widths.iter().map(|width| i64::from((*width).max(0))).sum();
-    let available = i64::from(bar.width.max(0));
-    let mut used = 0i64;
-    let mut previous = 0i64;
-    widths
-        .iter()
-        .map(|width| {
-            used += i64::from((*width).max(0));
-            let end = if total > available {
-                used * available / total
-            } else {
-                used
-            };
-            let rect = Rect {
-                x: bar.x + previous as i32,
-                width: (end - previous) as i32,
-                ..bar
-            };
-            previous = end;
-            rect
-        })
-        .collect()
+    crate::policy::behavior::query(fractal_core::desktop::CompactTabs {
+        bar,
+        widths: widths.to_vec(),
+    })
+}
+
+/// Horizontal strips approximate a small rounded corner with the solid renderer.
+fn rounded_pill(rect: Rect) -> Vec<Rect> {
+    let radius = 5.min(rect.width / 2).min(rect.height / 2);
+    let mut strips = Vec::new();
+    for y in 0..radius {
+        let dy = (radius - y) as f64 - 0.5;
+        let inset = (radius as f64 - ((radius * radius) as f64 - dy * dy).sqrt()).ceil() as i32;
+        for top in [rect.y + y, rect.y + rect.height - y - 1] {
+            strips.push(Rect {
+                x: rect.x + inset,
+                y: top,
+                width: rect.width - inset * 2,
+                height: 1,
+            });
+        }
+    }
+    strips.push(Rect {
+        y: rect.y + radius,
+        height: rect.height - 2 * radius,
+        ..rect
+    });
+    strips
 }
 
 #[cfg(test)]

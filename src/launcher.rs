@@ -18,11 +18,21 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn launch(&mut self, socket_name: &std::ffi::OsStr) -> std::io::Result<()> {
+    pub(crate) fn launch(
+        &mut self,
+        socket_name: &std::ffi::OsStr,
+        native: bool,
+    ) -> std::io::Result<()> {
         self.children
             .retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
 
-        let child = std::process::Command::new(&self.command.executable)
+        let mut command = std::process::Command::new(&self.command.executable);
+        if native {
+            command
+                .env("XDG_CURRENT_DESKTOP", "fractalwm")
+                .env("XDG_SESSION_TYPE", "wayland");
+        }
+        let child = command
             .args(&self.command.arguments)
             .env("WAYLAND_DISPLAY", socket_name)
             .env_remove("WAYLAND_SOCKET")

@@ -24,57 +24,56 @@ impl Default for CameraRect {
 
 impl CameraRect {
     pub(crate) fn from_rect(rect: Rect, bounds: Rect) -> Self {
-        Self {
-            x: f64::from(rect.x - bounds.x) / f64::from(bounds.width.max(1)),
-            y: f64::from(rect.y - bounds.y) / f64::from(bounds.height.max(1)),
-            width: f64::from(rect.width.max(1)) / f64::from(bounds.width.max(1)),
-            height: f64::from(rect.height.max(1)) / f64::from(bounds.height.max(1)),
-        }
+        crate::policy::behavior::query(fractal_core::desktop::CameraFrame { rect, bounds }).into()
     }
-
     pub(crate) fn project(self, rect: Rect, bounds: Rect) -> Rect {
-        let r = Self::from_rect(rect, bounds);
-        let x = f64::from(bounds.x) + (r.x - self.x) / self.width * f64::from(bounds.width);
-        let y = f64::from(bounds.y) + (r.y - self.y) / self.height * f64::from(bounds.height);
-        let right = x + r.width / self.width * f64::from(bounds.width);
-        let bottom = y + r.height / self.height * f64::from(bounds.height);
-        Rect {
-            x: x.round() as i32,
-            y: y.round() as i32,
-            width: (right.round() - x.round()).max(1.0) as i32,
-            height: (bottom.round() - y.round()).max(1.0) as i32,
-        }
+        crate::policy::behavior::query(fractal_core::desktop::CameraProject {
+            camera: self.into(),
+            rect,
+            bounds,
+        })
     }
 
     pub(crate) fn pan(&mut self, dx: f64, dy: f64, bounds: Rect) {
-        self.x -= dx / f64::from(bounds.width.max(1)) * self.width;
-        self.y -= dy / f64::from(bounds.height.max(1)) * self.height;
-        self.constrain();
+        *self = crate::policy::behavior::query(fractal_core::desktop::CameraPan {
+            camera: (*self).into(),
+            delta: (dx, dy).into(),
+            bounds,
+        })
+        .into();
     }
-
     pub(crate) fn scale_at(&mut self, factor: f64, point: Point<f64, Logical>, bounds: Rect) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let px = ((point.x - f64::from(bounds.x)) / f64::from(bounds.width.max(1))).clamp(0.0, 1.0);
-        let py =
-            ((point.y - f64::from(bounds.y)) / f64::from(bounds.height.max(1))).clamp(0.0, 1.0);
-        let width = (self.width / factor).clamp(0.01, 1.35);
-        let height = (self.height / factor).clamp(0.01, 1.35);
-        self.x += (self.width - width) * px;
-        self.y += (self.height - height) * py;
-        self.width = width;
-        self.height = height;
-        self.constrain();
+        *self = crate::policy::behavior::query(fractal_core::desktop::CameraScale {
+            camera: (*self).into(),
+            factor,
+            point: (point.x, point.y).into(),
+            bounds,
+        })
+        .into();
     }
+}
 
-    fn constrain(&mut self) {
-        self.x = self
-            .x
-            .clamp(-self.width * 0.3, (1.0 - self.width * 0.7).max(0.0));
-        self.y = self
-            .y
-            .clamp(-self.height * 0.3, (1.0 - self.height * 0.7).max(0.0));
+impl From<CameraRect> for fractal_core::desktop::CameraRect {
+    fn from(c: CameraRect) -> Self {
+        Self {
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+        }
+    }
+}
+impl From<fractal_core::desktop::CameraRect> for CameraRect {
+    fn from(c: fractal_core::desktop::CameraRect) -> Self {
+        Self {
+            x: c.x,
+            y: c.y,
+            width: c.width,
+            height: c.height,
+        }
     }
 }
 
@@ -94,8 +93,56 @@ pub(crate) struct CameraGesture {
     pub last: Point<f64, Logical>,
     pub scale: bool,
     pub initial: CameraRect,
-    pub button: u32,
+    pub kind: CameraGestureKind,
     pub pinch_scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CameraGestureKind {
+    Mouse(u32),
+    Touch,
+    Pinch,
+    FocusSwipe,
+    OverviewSwipe,
+}
+
+impl Camera {
+    /// Touchpad deltas belong to their gesture, never to pointer motion.
+    pub(crate) fn update_touchpad(
+        &mut self,
+        kind: CameraGestureKind,
+        delta: Point<f64, Logical>,
+        scale: f64,
+        bounds: Rect,
+    ) {
+        let Some(gesture) = &mut self.gesture else {
+            return;
+        };
+        if gesture.kind != kind {
+            return;
+        }
+        if matches!(
+            kind,
+            CameraGestureKind::FocusSwipe | CameraGestureKind::OverviewSwipe
+        ) {
+            gesture.last += delta;
+            return;
+        }
+        let (camera, last, pinch_scale) =
+            crate::policy::behavior::query(fractal_core::desktop::GestureMotion {
+                camera: self.current.into(),
+                pinch: kind == CameraGestureKind::Pinch,
+                delta: (delta.x, delta.y).into(),
+                scale,
+                last: (gesture.last.x, gesture.last.y).into(),
+                pinch_scale: gesture.pinch_scale,
+                bounds,
+            });
+        self.current = camera.into();
+        gesture.last = (last.x, last.y).into();
+        gesture.pinch_scale = pinch_scale;
+        self.target = self.current;
+    }
 }
 
 impl Camera {
@@ -116,17 +163,14 @@ impl Camera {
         let Some(start) = self.started else {
             return false;
         };
-        let t = (now.saturating_sub(start).as_secs_f64() / 0.24).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let lerp = |a, b| a + (b - a) * eased;
-        self.current = CameraRect {
-            x: lerp(self.from.x, self.target.x),
-            y: lerp(self.from.y, self.target.y),
-            width: lerp(self.from.width, self.target.width),
-            height: lerp(self.from.height, self.target.height),
-        };
-        if t >= 1.0 {
-            self.current = self.target;
+        let (current, finished) =
+            crate::policy::behavior::query(fractal_core::desktop::CameraAnimation {
+                from: self.from.into(),
+                target: self.target.into(),
+                elapsed: now.saturating_sub(start).as_secs_f64(),
+            });
+        self.current = current.into();
+        if finished {
             self.started = None;
         }
         true
@@ -235,7 +279,7 @@ impl crate::Compositor {
 
     pub(crate) fn world_scene(
         &self,
-        layout: &fractal_core::Layout<smithay::desktop::Window>,
+        layout: &crate::policy::Layout<smithay::desktop::Window>,
     ) -> fractal_core::LayoutScene<smithay::desktop::Window> {
         layout.rectangles_with_minimums(self.layout_metrics(), &self.window_minimums())
     }
@@ -289,17 +333,12 @@ impl crate::Compositor {
     }
 
     pub(crate) fn screen_to_world(&self, position: Point<f64, Logical>) -> Point<f64, Logical> {
-        let bounds = self.layout_bounds();
-        let c = self.camera.current;
-        (
-            f64::from(bounds.x)
-                + c.x * f64::from(bounds.width)
-                + (position.x - f64::from(bounds.x)) * c.width,
-            f64::from(bounds.y)
-                + c.y * f64::from(bounds.height)
-                + (position.y - f64::from(bounds.y)) * c.height,
-        )
-            .into()
+        let point = crate::policy::behavior::query(fractal_core::desktop::ScreenToWorld {
+            camera: self.camera.current.into(),
+            point: (position.x, position.y).into(),
+            bounds: self.layout_bounds(),
+        });
+        (point.x, point.y).into()
     }
 
     pub(crate) fn layout_seams(&self) -> Vec<fractal_core::SplitSeam> {
@@ -332,12 +371,38 @@ impl crate::Compositor {
     }
 
     pub(crate) fn finish_camera_gesture(&mut self, cancel: bool, serial: smithay::utils::Serial) {
-        if let Some(gesture) = self.camera.gesture.take()
-            && cancel
-        {
-            self.camera.jump(gesture.initial);
-        }
+        let gesture = self.camera.gesture.take();
         self.camera.wheel_deadline = None;
+        if let Some(gesture) = &gesture {
+            if cancel {
+                self.camera.jump(gesture.initial);
+            } else if matches!(
+                gesture.kind,
+                CameraGestureKind::FocusSwipe | CameraGestureKind::OverviewSwipe
+            ) {
+                let delta = gesture.last - gesture.origin;
+                let kind = if gesture.kind == CameraGestureKind::FocusSwipe {
+                    fractal_core::desktop::SwipeKind::Focus
+                } else {
+                    fractal_core::desktop::SwipeKind::Overview
+                };
+                match crate::policy::behavior::query(fractal_core::desktop::SwipeEffect {
+                    kind,
+                    delta: (delta.x, delta.y).into(),
+                }) {
+                    Some(fractal_core::desktop::GestureEffect::Focus(direction)) => {
+                        self.swipe_focus(direction, serial)
+                    }
+                    Some(fractal_core::desktop::GestureEffect::Overview(enabled)) => {
+                        self.set_overview(enabled, serial)
+                    }
+                    None => {}
+                }
+                self.retarget_camera();
+                self.arrange();
+                return;
+            }
+        }
         let bounds = self.layout_bounds();
         let current = self.camera.current;
         let rect = Rect {
@@ -360,6 +425,19 @@ impl crate::Compositor {
     }
 
     pub(crate) fn advance_visuals(&mut self) {
+        crate::policy::behavior::begin_frame();
+        self.poll_host_build();
+        if let Ok(appearance) = self.config.live_appearance()
+            && appearance != self.config.appearance
+        {
+            let scheme_changed = appearance.color_scheme != self.config.appearance.color_scheme;
+            self.config.appearance = appearance;
+            tracing::debug!("Appearance updated from live behavior");
+            if self.native_session && scheme_changed {
+                crate::appearance::apply(self.config.appearance.color_scheme);
+            }
+            self.arrange();
+        }
         let now = self.start_time.elapsed();
         if self
             .camera
@@ -406,7 +484,7 @@ impl crate::Compositor {
             last: point,
             scale,
             initial,
-            button,
+            kind: CameraGestureKind::Mouse(button),
             pinch_scale: 1.0,
         });
         true
@@ -414,7 +492,9 @@ impl crate::Compositor {
 
     pub(crate) fn update_camera_drag(&mut self, point: Point<f64, Logical>) {
         let bounds = self.layout_bounds();
-        if let Some(gesture) = &mut self.camera.gesture {
+        if let Some(gesture) = &mut self.camera.gesture
+            && matches!(gesture.kind, CameraGestureKind::Mouse(_))
+        {
             let dx = point.x - gesture.last.x;
             let dy = point.y - gesture.last.y;
             if gesture.scale {
@@ -448,7 +528,7 @@ impl crate::Compositor {
         let (center, distance) = touch_geometry(self.camera.touches[0].1, self.camera.touches[1].1);
         let bounds = self.layout_bounds();
         if let Some(gesture) = &mut self.camera.gesture
-            && gesture.button == 0
+            && gesture.kind == CameraGestureKind::Touch
         {
             self.camera
                 .current
@@ -468,11 +548,56 @@ impl crate::Compositor {
                 last: center,
                 scale: true,
                 initial,
-                button: 0,
+                kind: CameraGestureKind::Touch,
                 pinch_scale: distance,
             });
         }
     }
+
+    pub(crate) fn begin_touchpad_camera(&mut self, kind: CameraGestureKind) {
+        // A native gesture can be recognized after initial two-finger axis
+        // motion. Discard that tentative swipe without changing focus.
+        if self
+            .camera
+            .gesture
+            .as_ref()
+            .is_some_and(|gesture| gesture.kind == CameraGestureKind::FocusSwipe)
+        {
+            self.finish_camera_gesture(true, smithay::utils::SERIAL_COUNTER.next_serial());
+        }
+        let pointer = self.seat.get_pointer().unwrap();
+        if pointer.is_grabbed()
+            || self.seat.get_keyboard().unwrap().is_grabbed()
+            || self.pointer_drag.is_some()
+            || self.region_selection.is_some()
+            || self.seam_drag.is_some()
+            || self.fullscreen_window.is_some()
+            || self.camera.gesture.is_some()
+            || !self.camera.touches.is_empty()
+        {
+            return;
+        }
+        let point = pointer.current_location();
+        let initial = self.camera.current;
+        self.camera.jump(initial);
+        self.camera.wheel_deadline = None;
+        self.camera.gesture = Some(CameraGesture {
+            origin: point,
+            last: point,
+            scale: kind == CameraGestureKind::Pinch,
+            initial,
+            kind,
+            pinch_scale: 1.0,
+        });
+    }
+}
+
+/// Small movements are jitter; a completed swipe chooses its dominant axis.
+#[cfg(test)]
+fn swipe_direction(delta: Point<f64, Logical>) -> Option<fractal_core::FocusDirection> {
+    crate::policy::behavior::query(fractal_core::desktop::SwipeDirection {
+        delta: (delta.x, delta.y).into(),
+    })
 }
 
 fn touch_geometry(a: Point<f64, Logical>, b: Point<f64, Logical>) -> (Point<f64, Logical>, f64) {
@@ -485,6 +610,88 @@ fn touch_geometry(a: Point<f64, Logical>, b: Point<f64, Logical>) -> (Point<f64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn touchpad_camera(kind: CameraGestureKind) -> Camera {
+        Camera {
+            gesture: Some(CameraGesture {
+                origin: (200.0, 100.0).into(),
+                last: (200.0, 100.0).into(),
+                scale: kind == CameraGestureKind::Pinch,
+                initial: CameraRect::default(),
+                kind,
+                pinch_scale: 1.0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn navigation_swipes_accumulate_without_panning_or_scaling() {
+        for kind in [
+            CameraGestureKind::FocusSwipe,
+            CameraGestureKind::OverviewSwipe,
+        ] {
+            let mut camera = touchpad_camera(kind);
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800,
+            };
+            camera.update_touchpad(CameraGestureKind::Pinch, (100.0, 80.0).into(), 2.0, bounds);
+            assert_eq!(camera.gesture.as_ref().unwrap().last, (200.0, 100.0).into());
+            camera.update_touchpad(kind, (20.0, -15.0).into(), 1.0, bounds);
+            let gesture = camera.gesture.as_ref().unwrap();
+            assert_eq!(swipe_direction(gesture.last - gesture.origin), None);
+            camera.update_touchpad(kind, (30.0, -15.0).into(), 1.0, bounds);
+            let gesture = camera.gesture.as_ref().unwrap();
+            assert_eq!(
+                swipe_direction(gesture.last - gesture.origin),
+                Some(fractal_core::FocusDirection::Right)
+            );
+            assert_eq!(camera.current, CameraRect::default());
+            assert_eq!(camera.target, camera.current);
+        }
+    }
+
+    #[test]
+    fn swipe_directions_ignore_jitter_and_choose_the_dominant_axis() {
+        use fractal_core::FocusDirection::*;
+        for (delta, expected) in [
+            ((-39.0, 39.0), None),
+            ((-80.0, 20.0), Some(Left)),
+            ((80.0, -20.0), Some(Right)),
+            ((20.0, -80.0), Some(Up)),
+            ((-20.0, 80.0), Some(Down)),
+        ] {
+            assert_eq!(swipe_direction(delta.into()), expected);
+        }
+    }
+
+    #[test]
+    fn moving_pinch_scales_around_its_updated_center_using_cumulative_scale() {
+        let mut camera = touchpad_camera(CameraGestureKind::Pinch);
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        camera.update_touchpad(CameraGestureKind::Pinch, (50.0, 50.0).into(), 2.0, bounds);
+        camera.update_touchpad(CameraGestureKind::Pinch, (50.0, 50.0).into(), 4.0, bounds);
+        assert_eq!(camera.current.width, 0.25);
+        assert_eq!(camera.current.height, 0.25);
+        let anchor = Rect {
+            x: 200,
+            y: 100,
+            width: 1,
+            height: 1,
+        };
+        let projected = camera.current.project(anchor, bounds);
+        assert_eq!((projected.x, projected.y), (300, 200));
+        assert_eq!(camera.target, camera.current);
+    }
+
     #[test]
     fn projection_frames_region_without_changing_world_geometry() {
         let bounds = Rect {

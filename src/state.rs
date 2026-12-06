@@ -24,12 +24,13 @@ use smithay::{
     },
 };
 
+use crate::policy::Layout;
 use crate::{
     CalloopData,
     config::Config,
     launcher::{LaunchCommand, Launcher},
 };
-use fractal_core::{FocusDirection, Layout};
+use fractal_core::FocusDirection;
 use smithay::input::keyboard::Keycode;
 
 pub struct Compositor {
@@ -47,6 +48,7 @@ pub struct Compositor {
     pub(crate) double_click_candidate: Option<Window>,
     pub(crate) region_selection: Option<crate::selection::RegionSelection>,
     pub(crate) zoom_scroll: crate::selection::ZoomScroll,
+    pub(crate) keybindings_modal: Option<usize>,
     pub(crate) config: Config,
     pub(crate) text: std::cell::RefCell<crate::text::TextRenderer>,
     pub(crate) intercepted_keys: Vec<Keycode>,
@@ -57,10 +59,17 @@ pub struct Compositor {
     pub(crate) held_buttons: Vec<u32>,
     launcher: Launcher,
     pub loop_signal: LoopSignal,
+    pub(crate) native_session: bool,
+    pub(crate) requested_vt: Option<u8>,
+    pub(crate) restart_requested: bool,
+    pub(crate) restart_executable: Option<std::path::PathBuf>,
+    pub(crate) development: Option<crate::development::Development>,
 
     // Smithay State
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
+    pub(crate) cursor_image: smithay::input::pointer::CursorImageStatus,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Compositor>,
@@ -83,6 +92,10 @@ impl Compositor {
 
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_decoration_state =
+            smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(
+                &display_handle,
+            );
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let mut seat_state = SeatState::new();
@@ -124,6 +137,7 @@ impl Compositor {
             double_click_candidate: None,
             region_selection: None,
             zoom_scroll: crate::selection::ZoomScroll::default(),
+            keybindings_modal: None,
             config,
             text: std::cell::RefCell::new(crate::text::TextRenderer::new()?),
             intercepted_keys: Vec::new(),
@@ -134,10 +148,17 @@ impl Compositor {
             held_buttons: Vec::new(),
             launcher: Launcher::new(command),
             loop_signal,
+            native_session: false,
+            requested_vt: None,
+            restart_requested: false,
+            restart_executable: None,
+            development: None,
             socket_name,
 
             compositor_state,
             xdg_shell_state,
+            xdg_decoration_state,
+            cursor_image: smithay::input::pointer::CursorImageStatus::default_named(),
             shm_state,
             output_manager_state,
             seat_state,
@@ -285,7 +306,7 @@ impl Compositor {
     }
 
     pub(crate) fn launch_window(&mut self) -> std::io::Result<()> {
-        self.launcher.launch(&self.socket_name)
+        self.launcher.launch(&self.socket_name, self.native_session)
     }
 
     pub(crate) fn reload_config(&mut self, serial: Serial) {
@@ -295,6 +316,11 @@ impl Compositor {
                 self.cancel_region_selection();
                 self.cancel_layout_drag();
                 let focused = self.focused_window();
+                if self.native_session
+                    && config.appearance.color_scheme != self.config.appearance.color_scheme
+                {
+                    crate::appearance::apply(config.appearance.color_scheme);
+                }
                 self.config = config;
                 self.arrange();
                 // Keep keyboard focus on a mapped window after rearranging.
@@ -340,7 +366,10 @@ impl Compositor {
             })
             .map(|tile| (tile.window, tile.content))
             .collect();
-        if let Some(window) = direction.neighbor(self.focused_window().as_ref(), &rectangles) {
+        if let Some(window) =
+            self.layout
+                .focus_neighbor(self.focused_window().as_ref(), &rectangles, direction)
+        {
             self.focus_window(Some(&window), serial);
         }
     }
@@ -498,7 +527,8 @@ impl Compositor {
         &self,
         position: Point<f64, Logical>,
     ) -> Option<(crate::pointer::PointerSurface, Point<f64, Logical>)> {
-        if self.pointer_drag.is_some()
+        if self.keybindings_modal.is_some()
+            || self.pointer_drag.is_some()
             || self.region_selection.is_some()
             || self.seam_drag.is_some()
             || self.camera.gesture.is_some()

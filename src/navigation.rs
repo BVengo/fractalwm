@@ -3,98 +3,77 @@ use crate::Compositor;
 use fractal_core::{FrameTarget, Rect};
 use smithay::{desktop::Window, utils::Serial};
 
-/// Window identities survive tree normalization and drag-and-drop path changes.
-/// An empty selection means the complete layout, including future windows.
-pub(crate) struct ViewNavigation<T> {
-    current: Vec<T>,
-    back: Vec<Vec<T>>,
-    forward: Vec<Vec<T>>,
-    overview_return: Option<Vec<T>>,
-    maximize: Option<(T, Vec<Vec<T>>)>,
-}
+/// Window handles stay here; the worker receives a per-call identity table.
+pub(crate) struct ViewNavigation<T>(fractal_core::desktop::navigation::ViewNavigation<T>);
 
 impl<T> Default for ViewNavigation<T> {
     fn default() -> Self {
-        Self {
-            current: Vec::new(),
-            back: Vec::new(),
-            forward: Vec::new(),
-            overview_return: None,
-            maximize: None,
-        }
+        Self(Default::default())
     }
 }
 
 impl<T: Clone + PartialEq> ViewNavigation<T> {
-    pub(crate) fn current(&self) -> &[T] {
-        &self.current
-    }
-
-    fn push(history: &mut Vec<Vec<T>>, selection: Vec<T>) {
-        const HISTORY_LIMIT: usize = 64;
-        if history.len() == HISTORY_LIMIT {
-            history.remove(0);
-        }
-        history.push(selection);
-    }
-
-    fn set(&mut self, selection: Vec<T>) -> bool {
-        if self.current == selection {
-            return false;
-        }
-        self.overview_return = None;
-        self.maximize = None;
-        Self::push(
-            &mut self.back,
-            std::mem::replace(&mut self.current, selection),
-        );
-        self.forward.clear();
-        true
-    }
-
-    fn back(&mut self) -> bool {
-        self.overview_return = None;
-        self.maximize = None;
-        while let Some(selection) = self.back.pop() {
-            if selection != self.current {
-                Self::push(
-                    &mut self.forward,
-                    std::mem::replace(&mut self.current, selection),
-                );
-                return true;
+    fn run(
+        &mut self,
+        build: impl FnOnce(&mut dyn FnMut(&T) -> u64) -> fractal_core::desktop::navigation::Command,
+    ) -> bool {
+        let mut values = Vec::<T>::new();
+        let mut identify = |value: &T| {
+            if let Some(index) = values.iter().position(|existing| existing == value) {
+                return index as u64;
             }
-        }
-        false
-    }
-
-    fn forward(&mut self) -> bool {
-        self.overview_return = None;
-        self.maximize = None;
-        while let Some(selection) = self.forward.pop() {
-            if selection != self.current {
-                Self::push(
-                    &mut self.back,
-                    std::mem::replace(&mut self.current, selection),
-                );
-                return true;
-            }
-        }
-        false
-    }
-
-    fn toggle_overview(&mut self, resolve: impl FnOnce(&[T]) -> Option<Vec<T>>) -> bool {
-        if self.current.is_empty() {
-            let Some(previous) = self.overview_return.take() else {
-                return false;
-            };
-            return resolve(&previous).is_some_and(|selection| self.set(selection));
-        }
-        let previous = self.current.clone();
-        let changed = self.set(Vec::new());
-        self.overview_return = Some(previous);
+            values.push(value.clone());
+            (values.len() - 1) as u64
+        };
+        let state = self.0.map(&mut identify);
+        let command = build(&mut identify);
+        let (state, changed) = crate::policy::behavior::query(fractal_core::desktop::Navigation {
+            state,
+            command,
+            identities: values.len(),
+        });
+        self.0 = state.map(|id| values[*id as usize].clone());
         changed
     }
-
+    pub(crate) fn current(&self) -> &[T] {
+        self.0.current()
+    }
+    fn set(&mut self, selection: Vec<T>) -> bool {
+        self.run(|id| {
+            fractal_core::desktop::navigation::Command::Set(selection.iter().map(id).collect())
+        })
+    }
+    fn back(&mut self) -> bool {
+        self.run(|_| fractal_core::desktop::navigation::Command::Back)
+    }
+    fn forward(&mut self) -> bool {
+        self.run(|_| fractal_core::desktop::navigation::Command::Forward)
+    }
+    fn overview(
+        &mut self,
+        enabled: Option<bool>,
+        resolve: impl FnOnce(&[T]) -> Option<Vec<T>>,
+    ) -> bool {
+        let resolved = if self.current().is_empty() && enabled != Some(true) {
+            self.0.overview_return().and_then(resolve)
+        } else {
+            None
+        };
+        self.run(|id| fractal_core::desktop::navigation::Command::Overview {
+            enabled,
+            resolved: resolved.map(|s| s.iter().map(id).collect()),
+        })
+    }
+    fn toggle_overview(&mut self, resolve: impl FnOnce(&[T]) -> Option<Vec<T>>) -> bool {
+        self.overview(None, resolve)
+    }
+    fn set_overview(
+        &mut self,
+        enabled: bool,
+        resolve: impl FnOnce(&[T]) -> Option<Vec<T>>,
+    ) -> bool {
+        self.overview(Some(enabled), resolve)
+    }
     fn toggle_frame(
         &mut self,
         target: T,
@@ -102,42 +81,43 @@ impl<T: Clone + PartialEq> ViewNavigation<T> {
         exists: impl Fn(&[T]) -> bool,
         fallback: Vec<T>,
     ) -> bool {
-        if self.current.as_slice() == std::slice::from_ref(&target) {
-            let destination = self
-                .maximize
-                .take()
-                .filter(|(window, _)| window == &target)
-                .and_then(|(_, ancestors)| {
-                    ancestors.into_iter().find(|selection| {
-                        selection.as_slice() != std::slice::from_ref(&target) && exists(selection)
-                    })
-                })
-                .unwrap_or(fallback);
-            return self.set(destination);
-        }
-        let changed = self.set(vec![target.clone()]);
-        self.maximize = Some((target, return_path));
-        changed
+        let valid_frames: Vec<_> = self
+            .0
+            .maximize_ancestors()
+            .iter()
+            .filter(|selection| exists(selection))
+            .cloned()
+            .collect();
+        self.run(|id| fractal_core::desktop::navigation::Command::Frame {
+            target: id(&target),
+            return_path: return_path
+                .iter()
+                .map(|s| s.iter().map(&mut *id).collect())
+                .collect(),
+            valid_frames: valid_frames
+                .iter()
+                .map(|s| s.iter().map(&mut *id).collect())
+                .collect(),
+            fallback: fallback.iter().map(id).collect(),
+        })
     }
-
     pub(crate) fn retain(&mut self, windows: &[T]) {
-        self.current.retain(|window| windows.contains(window));
-        for selection in self.back.iter_mut().chain(&mut self.forward) {
-            selection.retain(|window| windows.contains(window));
-        }
+        self.run(|id| {
+            fractal_core::desktop::navigation::Command::Retain(windows.iter().map(id).collect())
+        });
     }
-
     pub(crate) fn include_new_window(&mut self, window: T) {
-        if !self.current.is_empty() && !self.current.contains(&window) {
-            self.current.push(window);
-        }
+        self.run(|id| fractal_core::desktop::navigation::Command::Include(id(&window)));
     }
-
-    /// Follow tab changes without adding a camera-history entry.
     pub(crate) fn reveal(&mut self, selection: Vec<T>) {
-        self.overview_return = None;
-        self.maximize = None;
-        self.current = selection;
+        self.run(|id| {
+            fractal_core::desktop::navigation::Command::Reveal(selection.iter().map(id).collect())
+        });
+    }
+    fn restore(&mut self, selection: Vec<T>) {
+        self.run(|id| {
+            fractal_core::desktop::navigation::Command::Restore(selection.iter().map(id).collect())
+        });
     }
 }
 
@@ -225,6 +205,53 @@ impl Compositor {
         }
     }
 
+    /// Directional overview gestures are idempotent, unlike the keyboard toggle.
+    pub(crate) fn set_overview(&mut self, overview: bool, serial: Serial) {
+        let layout = &self.layout;
+        if self
+            .navigation
+            .set_overview(overview, |selection| layout.frame_selection(selection))
+        {
+            self.refresh_view(serial);
+        }
+    }
+
+    /// Search the world geometry so a zoomed view can reach off-screen neighbors.
+    pub(crate) fn swipe_focus(&mut self, direction: fractal_core::FocusDirection, serial: Serial) {
+        let windows = self.layout.windows();
+        let id = |window: &Window| {
+            windows
+                .iter()
+                .position(|candidate| candidate == window)
+                .map(|index| index as u64)
+        };
+        let rectangles = self
+            .world_scene(&self.layout)
+            .windows
+            .into_iter()
+            .filter_map(|(window, rect)| Some((id(&window)?, rect)))
+            .collect();
+        let (target, selection) =
+            crate::policy::behavior::query(fractal_core::desktop::FocusNavigation {
+                target: self.focused_window().as_ref().and_then(id),
+                selection: self.navigation.current().iter().filter_map(id).collect(),
+                rectangles,
+                direction,
+            });
+        if let Some(selection) = selection {
+            self.apply_view(
+                selection
+                    .into_iter()
+                    .map(|id| windows[id as usize].clone())
+                    .collect(),
+                serial,
+            );
+        }
+        if let Some(target) = target {
+            self.focus_window(Some(&windows[target as usize]), serial);
+        }
+    }
+
     pub(crate) fn frame_focused(&mut self, serial: Serial) {
         if let Some(window) = self.focused_window() {
             let return_path = self.layout.frame_ancestors(self.navigation.current());
@@ -247,20 +274,22 @@ impl Compositor {
 
     pub(crate) fn view_back(&mut self, serial: Serial) {
         if self.navigation.back() {
-            self.navigation.current = self
+            let selection = self
                 .layout
                 .frame_selection(self.navigation.current())
                 .unwrap_or_default();
+            self.navigation.restore(selection);
             self.refresh_view(serial);
         }
     }
 
     pub(crate) fn view_forward(&mut self, serial: Serial) {
         if self.navigation.forward() {
-            self.navigation.current = self
+            let selection = self
                 .layout
                 .frame_selection(self.navigation.current())
                 .unwrap_or_default();
+            self.navigation.restore(selection);
             self.refresh_view(serial);
         }
     }
@@ -328,7 +357,7 @@ mod tests {
         assert!(!navigation.forward());
         assert!(navigation.back());
         assert!(navigation.back());
-        assert_eq!(navigation.current(), []);
+        assert!(navigation.current().is_empty());
     }
 
     #[test]
@@ -337,11 +366,11 @@ mod tests {
         navigation.set(vec![1, 2]);
         navigation.set(vec![2]);
         navigation.retain(&[1, 3]);
-        assert_eq!(navigation.current(), []);
+        assert!(navigation.current().is_empty());
         assert!(navigation.back());
         assert_eq!(navigation.current(), [1]);
         assert!(navigation.forward());
-        assert_eq!(navigation.current(), []);
+        assert!(navigation.current().is_empty());
     }
 
     #[test]
@@ -371,6 +400,19 @@ mod tests {
         assert!(navigation.toggle_overview(|_| unreachable!()));
         assert!(!navigation.toggle_overview(|_| None));
         assert!(navigation.current().is_empty());
+    }
+
+    #[test]
+    fn directional_overview_repeats_preserve_the_return_view() {
+        let mut navigation = ViewNavigation::default();
+        navigation.set(vec![1, 2]);
+        assert!(!navigation.set_overview(false, |_| unreachable!()));
+        assert!(navigation.set_overview(true, |_| unreachable!()));
+        assert!(!navigation.set_overview(true, |_| unreachable!()));
+        assert!(navigation.current().is_empty());
+        assert!(navigation.set_overview(false, |previous| Some(previous.to_vec())));
+        assert_eq!(navigation.current(), [1, 2]);
+        assert!(!navigation.set_overview(false, |_| unreachable!()));
     }
 
     #[test]

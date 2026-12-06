@@ -1,9 +1,10 @@
 // Adapted from Smithay 0.7.0 Smallvil. See LICENSES/Smithay-MIT.txt.
 use smithay::{
     backend::input::{
-        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureEndEvent,
-        GesturePinchUpdateEvent, InputBackend, InputEvent, KeyState, KeyboardKeyEvent,
-        PointerAxisEvent, PointerButtonEvent,
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+        GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
+        InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        PointerMotionEvent,
     },
     input::{
         keyboard::{FilterResult, Keysym},
@@ -12,7 +13,7 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use crate::{config::Action, state::Compositor};
+use crate::{camera::CameraGestureKind, config::Action, state::Compositor};
 use fractal_core::FocusDirection;
 use smithay::backend::input::TouchEvent;
 
@@ -66,7 +67,53 @@ impl Compositor {
         self.camera.touches.clear();
     }
 
+    fn pointer_motion(
+        &mut self,
+        pos: smithay::utils::Point<f64, smithay::utils::Logical>,
+        time: u32,
+    ) {
+        let serial = SERIAL_COUNTER.next_serial();
+
+        let pointer = self.seat.get_pointer().unwrap();
+
+        self.update_camera_drag(pos);
+        self.update_seam_drag(pos);
+        self.update_layout_drag(pos);
+        self.update_region_selection(pos);
+        let under = if self.pointer_drag.is_some()
+            || self.region_selection.is_some()
+            || self.seam_drag.is_some()
+        {
+            None
+        } else {
+            self.surface_under(pos)
+        };
+
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        if self.keybindings_modal.is_some()
+            && !matches!(
+                &event,
+                InputEvent::Keyboard { .. }
+                    | InputEvent::PointerMotionAbsolute { .. }
+                    | InputEvent::PointerMotion { .. }
+                    | InputEvent::PointerButton { .. }
+                    | InputEvent::PointerAxis { .. }
+            )
+        {
+            return;
+        }
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -93,6 +140,32 @@ impl Compositor {
                                 state.intercepted_keys.remove(index);
                             }
                             return FilterResult::Intercept(None);
+                        }
+
+                        if state.keybindings_modal.is_some() {
+                            if key_state == KeyState::Pressed {
+                                let action = state
+                                    .config
+                                    .keybindings
+                                    .action(modifiers, key.modified_sym());
+                                match key.modified_sym() {
+                                    _ if action == Some(Action::ShowKeybindings) => {
+                                        state.keybindings_modal = None
+                                    }
+                                    Keysym::Escape => state.keybindings_modal = None,
+                                    Keysym::Down | Keysym::Page_Down => state.scroll_keybindings(1),
+                                    Keysym::Up | Keysym::Page_Up => state.scroll_keybindings(-1),
+                                    Keysym::Home => state.keybindings_modal = Some(0),
+                                    _ => {}
+                                }
+                                state.intercepted_keys.push(keycode);
+                            }
+                            return if key_state == KeyState::Pressed {
+                                FilterResult::Intercept(None)
+                            } else {
+                                // Keys held before opening still need their client release.
+                                FilterResult::Forward
+                            };
                         }
 
                         if key_state != KeyState::Pressed || !shortcuts_allowed {
@@ -126,6 +199,12 @@ impl Compositor {
                             return FilterResult::Forward;
                         };
 
+                        if matches!(shortcut, Action::RebuildHost) && state.development.is_none() {
+                            return FilterResult::Forward;
+                        }
+                        if matches!(shortcut, Action::SwitchVt(_)) && !state.native_session {
+                            return FilterResult::Forward;
+                        }
                         state.cancel_layout_drag();
                         state.cancel_region_selection();
                         state.cancel_seam_drag();
@@ -138,38 +217,94 @@ impl Compositor {
                     },
                 );
 
-                match shortcut.flatten() {
-                    Some(Action::Launch) => {
-                        if let Err(error) = self.launch_window() {
-                            tracing::warn!(%error, "Could not launch application");
+                let actions = shortcut
+                    .flatten()
+                    .map(|action| {
+                        crate::policy::behavior::query(fractal_core::desktop::ActionPlan {
+                            action,
+                            native: self.native_session,
+                            development: self.development.is_some(),
+                            focused: self.focused_window().is_some(),
+                            overview: self.view_selection().is_empty(),
+                        })
+                    })
+                    .unwrap_or_default();
+                for action in actions {
+                    match Some(action) {
+                        Some(Action::ShowKeybindings) => {
+                            self.camera.touches.clear();
+                            self.keybindings_modal = Some(0);
                         }
+                        Some(Action::Launch) => {
+                            if let Err(error) = self.launch_window() {
+                                tracing::warn!(%error, "Could not launch application");
+                            }
+                        }
+                        Some(Action::Close) => {
+                            if let Some(window) = self.focused_window()
+                                && let Some(toplevel) = window.toplevel()
+                            {
+                                toplevel.send_close();
+                            }
+                        }
+                        Some(Action::FocusLeft) => {
+                            self.focus_direction(FocusDirection::Left, serial)
+                        }
+                        Some(Action::FocusRight) => {
+                            self.focus_direction(FocusDirection::Right, serial)
+                        }
+                        Some(Action::FocusUp) => self.focus_direction(FocusDirection::Up, serial),
+                        Some(Action::FocusDown) => {
+                            self.focus_direction(FocusDirection::Down, serial)
+                        }
+                        Some(Action::TabNext) => self.cycle_tab(false, serial),
+                        Some(Action::TabPrevious) => self.cycle_tab(true, serial),
+                        Some(Action::ReloadConfig) => self.reload_config(serial),
+                        Some(Action::RebuildHost) => self.rebuild_host(),
+                        Some(Action::ReloadBehavior) => crate::policy::runtime::request_reload(),
+                        Some(Action::Restart) => {
+                            self.restart_requested = true;
+                            self.loop_signal.stop();
+                        }
+                        Some(Action::Quit) => self.loop_signal.stop(),
+                        Some(Action::SwitchVt(vt)) => {
+                            if self.native_session {
+                                self.requested_vt = Some(vt);
+                            }
+                        }
+                        Some(Action::ResizeLeft) => self.resize_focused(FocusDirection::Left),
+                        Some(Action::ResizeRight) => self.resize_focused(FocusDirection::Right),
+                        Some(Action::ResizeUp) => self.resize_focused(FocusDirection::Up),
+                        Some(Action::ResizeDown) => self.resize_focused(FocusDirection::Down),
+                        Some(Action::Fullscreen) => self.toggle_fullscreen(serial),
+                        Some(Action::ZoomIn) => self.zoom_in(serial),
+                        Some(Action::ZoomOut) => self.zoom_out(serial),
+                        Some(Action::ZoomReset) => self.zoom_reset(serial),
+                        Some(Action::FrameFocused) => self.frame_focused(serial),
+                        Some(Action::ViewBack) => self.view_back(serial),
+                        Some(Action::ViewForward) => self.view_forward(serial),
+                        Some(Action::MoveLeft) => self.move_focused(FocusDirection::Left, serial),
+                        Some(Action::MoveRight) => self.move_focused(FocusDirection::Right, serial),
+                        Some(Action::MoveUp) => self.move_focused(FocusDirection::Up, serial),
+                        Some(Action::MoveDown) => self.move_focused(FocusDirection::Down, serial),
+                        None => {}
                     }
-                    Some(Action::FocusLeft) => self.focus_direction(FocusDirection::Left, serial),
-                    Some(Action::FocusRight) => self.focus_direction(FocusDirection::Right, serial),
-                    Some(Action::FocusUp) => self.focus_direction(FocusDirection::Up, serial),
-                    Some(Action::FocusDown) => self.focus_direction(FocusDirection::Down, serial),
-                    Some(Action::TabNext) => self.cycle_tab(false, serial),
-                    Some(Action::TabPrevious) => self.cycle_tab(true, serial),
-                    Some(Action::ReloadConfig) => self.reload_config(serial),
-                    Some(Action::ResizeLeft) => self.resize_focused(FocusDirection::Left),
-                    Some(Action::ResizeRight) => self.resize_focused(FocusDirection::Right),
-                    Some(Action::ResizeUp) => self.resize_focused(FocusDirection::Up),
-                    Some(Action::ResizeDown) => self.resize_focused(FocusDirection::Down),
-                    Some(Action::Fullscreen) => self.toggle_fullscreen(serial),
-                    Some(Action::ZoomIn) => self.zoom_in(serial),
-                    Some(Action::ZoomOut) => self.zoom_out(serial),
-                    Some(Action::ZoomReset) => self.zoom_reset(serial),
-                    Some(Action::FrameFocused) => self.frame_focused(serial),
-                    Some(Action::ViewBack) => self.view_back(serial),
-                    Some(Action::ViewForward) => self.view_forward(serial),
-                    Some(Action::MoveLeft) => self.move_focused(FocusDirection::Left, serial),
-                    Some(Action::MoveRight) => self.move_focused(FocusDirection::Right, serial),
-                    Some(Action::MoveUp) => self.move_focused(FocusDirection::Up, serial),
-                    Some(Action::MoveDown) => self.move_focused(FocusDirection::Down, serial),
-                    None => {}
                 }
             }
-            InputEvent::PointerMotion { .. } => {}
+            InputEvent::PointerMotion { event, .. } => {
+                let Some(pointer) = self.seat.get_pointer() else {
+                    return;
+                };
+                let rect = self.output_rect();
+                let mut pos = pointer.current_location() + event.delta();
+                pos.x = pos
+                    .x
+                    .clamp(f64::from(rect.x), f64::from(rect.x + rect.width - 1));
+                pos.y = pos
+                    .y
+                    .clamp(f64::from(rect.y), f64::from(rect.y + rect.height - 1));
+                self.pointer_motion(pos, event.time_msec());
+            }
             InputEvent::PointerMotionAbsolute { event, .. } => {
                 let output = self.space.outputs().next().unwrap();
 
@@ -177,33 +312,7 @@ impl Compositor {
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
 
-                let serial = SERIAL_COUNTER.next_serial();
-
-                let pointer = self.seat.get_pointer().unwrap();
-
-                self.update_camera_drag(pos);
-                self.update_seam_drag(pos);
-                self.update_layout_drag(pos);
-                self.update_region_selection(pos);
-                let under = if self.pointer_drag.is_some()
-                    || self.region_selection.is_some()
-                    || self.seam_drag.is_some()
-                {
-                    None
-                } else {
-                    self.surface_under(pos)
-                };
-
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: pos,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
+                self.pointer_motion(pos, event.time_msec());
             }
             InputEvent::PointerButton { event, .. } => {
                 let pointer = self.seat.get_pointer().unwrap();
@@ -237,7 +346,7 @@ impl Compositor {
                             .camera
                             .gesture
                             .as_ref()
-                            .is_some_and(|gesture| gesture.button == button)
+                            .is_some_and(|gesture| gesture.kind == CameraGestureKind::Mouse(button))
                         {
                             self.finish_camera_gesture(false, serial);
                         }
@@ -264,6 +373,23 @@ impl Compositor {
                         if button == 0x111 && self.region_selection.is_some() {
                             self.finish_region_selection(serial);
                         }
+                    }
+                    return;
+                }
+                if self.keybindings_modal.is_some() {
+                    if button_state == ButtonState::Pressed {
+                        self.intercepted_buttons.push(button);
+                    } else {
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
                     }
                     return;
                 }
@@ -403,29 +529,101 @@ impl Compositor {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                if self.keybindings_modal.is_some() {
+                    let amount = event
+                        .amount_v120(Axis::Vertical)
+                        .or_else(|| event.amount(Axis::Vertical))
+                        .unwrap_or(0.0);
+                    self.scroll_keybindings(if amount > 0.0 {
+                        1
+                    } else if amount < 0.0 {
+                        -1
+                    } else {
+                        0
+                    });
+                    return;
+                }
                 if self.pointer_drag.is_some()
                     || self.region_selection.is_some()
                     || self.seam_drag.is_some()
+                    || self
+                        .camera
+                        .gesture
+                        .as_ref()
+                        .is_some_and(|gesture| gesture.kind != CameraGestureKind::FocusSwipe)
                 {
                     return;
                 }
                 let modifiers = self.seat.get_keyboard().unwrap().modifier_state();
-                if self.config.input.modifier.matches(&modifiers)
+                let route = crate::policy::behavior::query(fractal_core::desktop::ScrollRoute {
+                    finger: event.source() == AxisSource::Finger,
+                    modified: self.config.input.modifier.matches(&modifiers),
+                });
+                // Libinput reports two-finger swipes as finger axis events, rather
+                // than GestureSwipe events. Collect them until lift-off or idle.
+                if route == fractal_core::desktop::ScrollRouting::Focus {
+                    let dx = event.amount(Axis::Horizontal).unwrap_or(0.0);
+                    let dy = event.amount(Axis::Vertical).unwrap_or(0.0);
+                    if dx == 0.0 && dy == 0.0 {
+                        if self
+                            .camera
+                            .gesture
+                            .as_ref()
+                            .is_some_and(|gesture| gesture.kind == CameraGestureKind::FocusSwipe)
+                        {
+                            self.finish_camera_gesture(false, SERIAL_COUNTER.next_serial());
+                        }
+                        return;
+                    }
+                    if self.camera.gesture.is_none() {
+                        self.begin_touchpad_camera(CameraGestureKind::FocusSwipe);
+                    }
+                    let bounds = self.layout_bounds();
+                    self.camera.update_touchpad(
+                        CameraGestureKind::FocusSwipe,
+                        (-dx, -dy).into(),
+                        1.0,
+                        bounds,
+                    );
+                    if self.camera.gesture.is_some() {
+                        self.camera.wheel_deadline = Some(
+                            self.start_time.elapsed()
+                                + std::time::Duration::from_millis(
+                                    crate::policy::behavior::query(
+                                        fractal_core::desktop::InteractionSettings {},
+                                    )
+                                    .idle_ms,
+                                ),
+                        );
+                    }
+                    return;
+                }
+                if route == fractal_core::desktop::ScrollRouting::Camera
+                    && self.fullscreen_window.is_none()
                     && !self.seat.get_pointer().unwrap().is_grabbed()
                     && !self.seat.get_keyboard().unwrap().is_grabbed()
                 {
                     if matches!(event.source(), AxisSource::Finger | AxisSource::Continuous) {
-                        let amount = event.amount(Axis::Vertical).unwrap_or(0.0);
+                        let dx = event.amount(Axis::Horizontal).unwrap_or(0.0);
+                        let dy = event.amount(Axis::Vertical).unwrap_or(0.0);
+                        if dx == 0.0 && dy == 0.0 {
+                            return;
+                        }
+                        self.zoom_scroll.reset();
                         let bounds = self.layout_bounds();
                         let mut camera = self.camera.current;
-                        camera.scale_at(
-                            (-amount / 240.0).exp(),
-                            self.seat.get_pointer().unwrap().current_location(),
-                            bounds,
-                        );
+                        // Axis deltas describe scrolling, opposite to dragging content.
+                        camera.pan(-dx, -dy, bounds);
                         self.camera.jump(camera);
-                        self.camera.wheel_deadline =
-                            Some(self.start_time.elapsed() + std::time::Duration::from_millis(180));
+                        self.camera.wheel_deadline = Some(
+                            self.start_time.elapsed()
+                                + std::time::Duration::from_millis(
+                                    crate::policy::behavior::query(
+                                        fractal_core::desktop::InteractionSettings {},
+                                    )
+                                    .idle_ms,
+                                ),
+                        );
                         return;
                     }
                     let amount = event
@@ -501,7 +699,7 @@ impl Compositor {
                         .camera
                         .gesture
                         .as_ref()
-                        .is_some_and(|gesture| gesture.button == 0)
+                        .is_some_and(|gesture| gesture.kind == CameraGestureKind::Touch)
                 {
                     self.finish_camera_gesture(false, SERIAL_COUNTER.next_serial());
                 }
@@ -512,58 +710,64 @@ impl Compositor {
                     .camera
                     .gesture
                     .as_ref()
-                    .is_some_and(|gesture| gesture.button == 0)
+                    .is_some_and(|gesture| gesture.kind == CameraGestureKind::Touch)
                 {
                     self.finish_camera_gesture(true, SERIAL_COUNTER.next_serial());
                 }
             }
-            InputEvent::GesturePinchBegin { .. } => {
-                let pointer = self.seat.get_pointer().unwrap();
-                if !pointer.is_grabbed()
-                    && !self.seat.get_keyboard().unwrap().is_grabbed()
-                    && self.pointer_drag.is_none()
-                    && self.region_selection.is_none()
-                    && self.seam_drag.is_none()
-                    && self.fullscreen_window.is_none()
-                {
-                    let point = pointer.current_location();
-                    let initial = self.camera.current;
-                    self.camera.jump(initial);
-                    self.camera.wheel_deadline = None;
-                    self.camera.gesture = Some(crate::camera::CameraGesture {
-                        origin: point,
-                        last: point,
-                        scale: true,
-                        initial,
-                        button: 0,
-                        pinch_scale: 1.0,
-                    });
+            InputEvent::GestureSwipeBegin { event, .. } => {
+                match crate::policy::behavior::query(fractal_core::desktop::SwipeBegin {
+                    fingers: event.fingers(),
+                }) {
+                    Some(fractal_core::desktop::SwipeKind::Focus) => {
+                        self.begin_touchpad_camera(CameraGestureKind::FocusSwipe)
+                    }
+                    Some(fractal_core::desktop::SwipeKind::Overview) => {
+                        self.begin_touchpad_camera(CameraGestureKind::OverviewSwipe)
+                    }
+                    None => {}
                 }
+            }
+            InputEvent::GestureSwipeUpdate { event, .. } => {
+                let bounds = self.layout_bounds();
+                if let Some(kind) = self.camera.gesture.as_ref().map(|gesture| gesture.kind)
+                    && matches!(
+                        kind,
+                        CameraGestureKind::FocusSwipe | CameraGestureKind::OverviewSwipe
+                    )
+                {
+                    self.camera
+                        .update_touchpad(kind, event.delta(), 1.0, bounds);
+                }
+            }
+            InputEvent::GestureSwipeEnd { event, .. }
+                if self.camera.gesture.as_ref().is_some_and(|gesture| {
+                    matches!(
+                        gesture.kind,
+                        CameraGestureKind::FocusSwipe | CameraGestureKind::OverviewSwipe
+                    )
+                }) =>
+            {
+                self.finish_camera_gesture(event.cancelled(), SERIAL_COUNTER.next_serial());
+            }
+            InputEvent::GesturePinchBegin { .. } => {
+                self.begin_touchpad_camera(CameraGestureKind::Pinch);
             }
             InputEvent::GesturePinchUpdate { event, .. } => {
                 let bounds = self.layout_bounds();
-                if let Some(gesture) = &mut self.camera.gesture
-                    && gesture.button == 0
-                {
-                    let scale = event.scale();
-                    self.camera.current.scale_at(
-                        scale / gesture.pinch_scale,
-                        gesture.origin,
-                        bounds,
-                    );
-                    self.camera
-                        .current
-                        .pan(event.delta_x(), event.delta_y(), bounds);
-                    self.camera.target = self.camera.current;
-                    gesture.pinch_scale = scale;
-                }
+                self.camera.update_touchpad(
+                    CameraGestureKind::Pinch,
+                    event.delta(),
+                    event.scale(),
+                    bounds,
+                );
             }
             InputEvent::GesturePinchEnd { event, .. }
                 if self
                     .camera
                     .gesture
                     .as_ref()
-                    .is_some_and(|gesture| gesture.button == 0) =>
+                    .is_some_and(|gesture| gesture.kind == CameraGestureKind::Pinch) =>
             {
                 self.finish_camera_gesture(event.cancelled(), SERIAL_COUNTER.next_serial());
             }

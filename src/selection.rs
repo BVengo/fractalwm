@@ -28,17 +28,15 @@ impl ZoomScroll {
             self.reset();
             return 0;
         }
-        if self
-            .last_time
-            .is_some_and(|last| time.wrapping_sub(last) > 300)
-            || (amount != 0.0 && self.amount.signum() != amount.signum())
-        {
-            self.amount = 0.0;
-        }
-        self.last_time = Some(time);
-        self.amount = (self.amount + amount).clamp(-4.0, 4.0);
-        let steps = self.amount.trunc() as i32;
-        self.amount -= f64::from(steps);
+        let (next_amount, last_time, steps) =
+            crate::policy::behavior::query(fractal_core::desktop::ScrollStep {
+                amount: self.amount,
+                last_time: self.last_time,
+                delta: amount,
+                time,
+            });
+        self.amount = next_amount;
+        self.last_time = last_time;
         steps
     }
 }
@@ -118,18 +116,9 @@ impl Compositor {
 }
 
 fn selection_rect(origin: Point<f64, Logical>, current: Point<f64, Logical>) -> Option<Rect> {
-    let x = origin.x.min(current.x).floor() as i32;
-    let y = origin.y.min(current.y).floor() as i32;
-    let right = origin.x.max(current.x).ceil() as i32;
-    let bottom = origin.y.max(current.y).ceil() as i32;
-    let width = right.saturating_sub(x);
-    let height = bottom.saturating_sub(y);
-    // A click or line cannot accidentally frame a region.
-    (width >= 8 && height >= 8).then_some(Rect {
-        x,
-        y,
-        width,
-        height,
+    crate::policy::behavior::query(fractal_core::desktop::SelectionRect {
+        origin: (origin.x, origin.y).into(),
+        current: (current.x, current.y).into(),
     })
 }
 
